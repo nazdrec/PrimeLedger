@@ -1,9 +1,13 @@
-"""Reading the user's screenshots with the connection chosen in the settings.
+"""Reading the user's screenshots of prime parts.
 
-Who reads is decided in providers/: a command-line program under the user's own subscription
-login (Claude Code, Codex) or a web API called with the user's own key.  Each call gets one
-screenshot (cut into tiles).  Text on a picture is treated as data: the answer is parsed as
-JSON, checked and matched against the catalog, nothing in it is ever executed.
+Who reads is the user's choice in the settings (localread.chosen):
+  * the built-in reading (localread.py) -- plain code and the letter recogniser of Windows, no
+    neural network, nothing leaves the computer; it reads the inventory tiles and nothing else;
+  * a connection from providers/: a command-line program under the user's own subscription login
+    (Claude Code, Codex) or a web API called with the user's own key.  Each call gets one
+    screenshot (cut into tiles).
+Either way text on a picture is treated as data: an answer is parsed, checked and matched against
+the catalog, nothing in it is ever executed.
 
 The app still never touches the game: the input is picture files the user made.
 """
@@ -22,7 +26,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import config, continuity, i18n, inventory, mastery, providers, settings, shots
+from . import config, continuity, i18n, inventory, localread, mastery, providers, settings, shots
 from .i18n import tr
 from .matching import Matcher, split_blueprint
 from .providers import ProviderError, Task
@@ -427,6 +431,13 @@ def combine(per_shot: List[Dict[str, Any]], catalog: Dict[str, Any]) -> Dict[str
                     entry["count_hidden"] = True
                 if screen == "inventory" and it.get("row") and it.get("col"):
                     entry["pos"] = [it["row"], it["col"]]     # the tile it was read from, for the review
+                # the built-in reading says which part it took the tile for and whether it is sure (localread.py)
+                if isinstance(it.get("guess"), str) and it["guess"]:
+                    entry["guess"] = it["guess"]
+                if isinstance(it.get("doubt"), str) and it["doubt"]:
+                    entry["doubt"] = it["doubt"]
+                    if it.get("blueprint_word") is None:
+                        entry["blueprint"] = None             # the word may be among what was not read
                 parts.append(entry)
         if shot["notes"]:
             notes.append(f"{shot_name}: {shot['notes']}")
@@ -452,6 +463,7 @@ class Job:
         self.reports: Dict[str, Any] = {}
         self.joins: Dict[str, Any] = {}
         self.suggested = "replace"
+        self.reader = ""                # who read the batch: "local" or the id of a connection
         self._cancel = threading.Event()
         self._procs: list = []
         self._lock = threading.Lock()
@@ -468,6 +480,7 @@ class Job:
                 "total": len(self.files),
                 "seconds": round((self.finished_at or time.time()) - self.started_at),
                 "suggested": self.suggested,
+                "reader": self.reader,
             }
             if self.state == "review" and self.combined is not None:
                 data["notes"] = self.combined["notes"]
@@ -497,15 +510,41 @@ class Job:
         shutil.rmtree(self._work, ignore_errors=True)
 
     # -- work --
+    def _reader(self) -> Any:
+        """Who reads this batch: a function (index, file entry) -> the answer for one screenshot."""
+        if localread.chosen() == "local":
+            self.reader = localread.ID
+            local = localread.Reader(self.catalog)      # raises when the built-in reading cannot work here
+
+            def read_local(idx: int, entry: Dict[str, Any]) -> Dict[str, Any]:
+                return local.read(entry["path"])
+            return read_local
+
+        provider = providers.current()
+        self.reader = provider.id
+        status = provider.status()
+        if not status["ready"]:
+            status = provider.status(force=True)     # a remembered "not signed in" may be out of date
+        if not status["ready"]:
+            raise not_ready(status)
+        job_task = task()
+
+        def read_remote(idx: int, entry: Dict[str, Any]) -> Dict[str, Any]:
+            tiles = shots.make_tiles(entry["path"], self._work / f"shot{idx:03d}")
+            found = tile_grid(entry["path"])
+            shot_task = job_task.with_grid(len(found["cols"])) if found else job_task
+            res = read_screenshot(provider, tiles[0].parent, tiles, shot_task, holder=self._procs)
+            if res["screen"] != "inventory" or not found:
+                for it in res["items"]:
+                    it["row"] = it["col"] = None
+            else:
+                check_places(res, len(found["rows"]), len(found["cols"]))
+            return res
+        return read_remote
+
     def run(self) -> None:
         try:
-            provider = providers.current()
-            status = provider.status()
-            if not status["ready"]:
-                status = provider.status(force=True)     # a remembered "not signed in" may be out of date
-            if not status["ready"]:
-                raise not_ready(status)
-            job_task = task()
+            read_one = self._reader()
             parallel = settings.parallel()
             queue = list(range(len(self.files)))
             fatal: List[RecognizeError] = []
@@ -519,23 +558,15 @@ class Job:
                         entry = self.files[idx]
                         entry["state"] = "reading"
                     try:
-                        tiles = shots.make_tiles(entry["path"], self._work / f"shot{idx:03d}")
-                        found = tile_grid(entry["path"])
-                        shot_task = job_task.with_grid(len(found["cols"])) if found else job_task
-                        res = read_screenshot(provider, tiles[0].parent, tiles, shot_task, holder=self._procs)
+                        res = read_one(idx, entry)
                         res["shot"] = entry["name"]
-                        if res["screen"] != "inventory" or not found:
-                            for it in res["items"]:
-                                it["row"] = it["col"] = None
-                        else:
-                            check_places(res, len(found["rows"]), len(found["cols"]))
                         with self._lock:
                             self._results.append(res)
                             entry.update({"state": "done", "parts": len(res["items"]), "screen": res["screen"]})
                     except RecognizeError as exc:
                         with self._lock:
                             entry.update({"state": "error", "error": str(exc)})
-                        if exc.code in providers.FATAL:
+                        if exc.code in providers.FATAL or exc.code in localread.FATAL:
                             fatal.append(exc)      # no point in trying the rest
                     except ValueError as exc:      # not a picture: say so, go on with the others
                         with self._lock:
@@ -627,6 +658,15 @@ class Job:
         self._enter_review(best[1])
         save_pending(self)
 
+    @staticmethod
+    def _settle(row: Dict[str, Any], mark: str) -> None:
+        """The user has answered one of the built-in reading's doubts about a line ("caption" or "count")."""
+        left = [m for m in str(row.get("doubt") or "").split("+") if m and m != mark]
+        if left:
+            row["doubt"] = "+".join(left)
+        else:
+            row.pop("doubt", None)
+
     def _enter_review(self, combined: Dict[str, Any]) -> None:
         reports = self._preview(combined)
         with self._lock:
@@ -692,10 +732,12 @@ class Job:
                     raise RecognizeError(tr("Такой прайм-части в каталоге нет"), "state")
                 row["slug"] = slug
                 row.pop("skip", None)
+                self._settle(row, "caption")    # the user has looked at the tile and named the part
             if count is not None:
                 row["count"] = max(1, min(9999, int(count)))
                 row["count_known"] = True
                 row.pop("count_hidden", None)
+                self._settle(row, "count")
             combined = dict(self.combined)
             combined["parts"] = parts[:entry] + [row] + parts[entry + 1:]
         self._enter_review(combined)
@@ -748,6 +790,7 @@ def save_pending(job: Job) -> None:
                 "files": [{k: f[k] for k in ("name", "state", "parts", "error", "screen")} for f in job.files],
                 "combined": job.combined,
                 "joins": job.joins,
+                "reader": job.reader,
             }
         config.DATA_DIR.mkdir(parents=True, exist_ok=True)
         tmp = PENDING_FILE.with_name(PENDING_FILE.name + ".tmp")
@@ -785,6 +828,7 @@ def restore_pending(catalog: Dict[str, Any]) -> Optional[Job]:
                   "screen": f.get("screen", "")} for f in files]
     seconds = float(payload.get("seconds") or 0)
     job.joins = payload["joins"] if isinstance(payload.get("joins"), dict) else {}
+    job.reader = payload["reader"] if isinstance(payload.get("reader"), str) else ""
     job.started_at = time.time() - seconds
     job.finished_at = time.time()
     try:

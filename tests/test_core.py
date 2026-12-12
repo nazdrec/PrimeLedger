@@ -867,10 +867,12 @@ class Recognition(unittest.TestCase):
         self.data_file = Path(_TMP.name) / "fake_data.json"
         os.environ["FAKE_RECOGNIZE_DATA"] = str(self.data_file)
         os.environ["ANTHROPIC_API_KEY"] = "must-not-reach-the-child"
+        settings.save({"parts_reader": "ai"})       # these tests are about a connection; the built-in reading has its own
 
     def tearDown(self):
         for key in ("PRIMESETS_CLAUDE_CMD", "FAKE_RECOGNIZE_MODE", "FAKE_RECOGNIZE_DATA", "ANTHROPIC_API_KEY"):
             os.environ.pop(key, None)
+        settings.save({"parts_reader": ""})
 
     @staticmethod
     def tiny_png() -> bytes:

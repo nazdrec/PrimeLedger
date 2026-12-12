@@ -346,7 +346,10 @@ class SellersOfMissingParts(unittest.TestCase):
                 raise FetchError("the market did not answer")
             return orders[slug], {"fetched_at": 1700000000.0 + len(asked), "stale": False}
 
-        return SimpleNamespace(catalog=self.cat, wfm=SimpleNamespace(top_orders=top_orders)), asked
+        def top_orders_cached(slug):                 # what was just answered is what is remembered
+            return (orders[slug], 1700000000.0) if slug in orders else None
+
+        return SimpleNamespace(catalog=self.cat, wfm=SimpleNamespace(top_orders=top_orders, top_orders_cached=top_orders_cached)), asked
 
     def test_a_missing_part_comes_with_its_three_cheapest_sellers_who_are_in_the_game(self):
         state, asked = self.state({"akstiletto_prime_receiver": {
@@ -354,7 +357,8 @@ class SellersOfMissingParts(unittest.TestCase):
                      order("Fourth", 20)],
             "buy": [order("Buyer", 99)]}})
         got = server.parts_market(state, "akstiletto_prime_set", False, "missing")
-        self.assertEqual(asked, [("akstiletto_prime_receiver", False)])      # the one request the price needs anyway
+        # the one request the price needs anyway -- and the set itself, to weigh the purchase against (never forced)
+        self.assertEqual(asked, [("akstiletto_prime_receiver", False), ("akstiletto_prime_set", False)])
         row, = got["parts"]
         self.assertEqual((row["slug"], row["units"], row["price"], row["basis"], row["orders_at"]),
                          ("akstiletto_prime_receiver", 2, 12, "ingame", 1700000001.0))
@@ -376,10 +380,10 @@ class SellersOfMissingParts(unittest.TestCase):
     def test_a_part_the_market_did_not_answer_about_has_no_sellers(self):
         state, asked = self.state({})
         got = server.parts_market(state, "akstiletto_prime_set", True, "missing")
-        self.assertEqual(asked, [("akstiletto_prime_receiver", True)])
+        self.assertEqual(asked, [("akstiletto_prime_receiver", True), ("akstiletto_prime_set", False)])
         row, = got["parts"]
         self.assertEqual((row["sellers"], row["orders_at"], row["price"]), ([], None, None))
-        self.assertEqual((got["total"], got["oldest_at"], len(got["errors"])), (None, None, 1))
+        self.assertEqual((got["total"], got["oldest_at"], len(got["errors"])), (None, None, 2))
 
     def test_the_other_lists_of_parts_carry_no_sellers(self):
         state, asked = self.state({slug: {"sell": [order("S", 6)], "buy": []} for slug in FULL_AKSTILETTO})

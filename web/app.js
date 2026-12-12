@@ -53,6 +53,7 @@ const ICONS = {
   external: '<path d="M9 3h4v4"/><path d="M13 3 7.5 8.5"/><path d="M11 9.5V12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h2.5"/>',
   plus: '<path d="M8 3.5v9M3.5 8h9"/>',
   minus: '<path d="M3.5 8h9"/>',
+  flag: '<path d="M4 14V2.6"/><path d="M4 3.2h7.6L9.9 5.9l1.7 2.7H4"/>',
   close: '<path d="m4 4 8 8M12 4l-8 8"/>',
   sun: '<circle cx="8" cy="8" r="2.8"/><path d="M8 1.6v1.6M8 12.8v1.6M1.6 8h1.6M12.8 8h1.6M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M3.5 12.5l1.1-1.1M11.4 4.6l1.1-1.1"/>',
   moon: '<path d="M13 9.6A5.6 5.6 0 0 1 6.4 3a5.6 5.6 0 1 0 6.6 6.6Z"/>',
@@ -267,6 +268,16 @@ function setNameCell(set) {
   const meta = [h("span", null, CATEGORY[set.category] || "")];
   const chip = masteryChip(set);
   if (chip) meta.push(chip);
+  if (set.goal) {
+    meta.push(h("span", { class: "chip goal", title: t("Ваша цель: столько полных комплектов вы хотите собрать") },
+      icon("flag"), tn("цель: # комплект|цель: # комплекта|цель: # комплектов", set.goal.target)));
+    if (set.goal.note) meta.push(h("span", { class: "goal-note", title: set.goal.note }, set.goal.note));
+  }
+  for (const n of set.built_from || []) {
+    const what = `${n.count} × ${n.title}`;
+    meta.push(h("span", { class: "chip quiet", title: t("На warframe.market этот комплект — только чертёж и связь. Чтобы построить оружие в Кузнице, нужны ещё построенные: {0}.", what) },
+      t("для постройки ещё {0}", what)));
+  }
   return h("div", { class: "item" },
     thumb(set.thumb),
     h("div", { class: "item-text" },
@@ -554,28 +565,39 @@ function sellersBlock(set, part, row) {
 /* "Купил": the part goes into the inventory at once.  The app cannot see a trade, it is told about it;
    the message that follows offers to take the press back. */
 async function boughtPart(set, part, sl) {
+  const goal = set.goal;
   try {
     S.data = await post("/api/inventory/bought", { slug: part.slug, count: sl.count, platinum: sl.platinum, seller: sl.user });
   } catch (err) { toast(err.message); return; }
+  // a goal this purchase has reached is taken off by the server: it is told about right here, with the purchase
+  const reached = (S.data.goals_reached || []).find((g) => g.slug === set.slug);
+  S.data.goals_reached = (S.data.goals_reached || []).filter((g) => g.slug !== set.slug);
   const complete = S.data.complete.some((x) => x.slug === set.slug);
+  const row = nearSets().find((x) => x.slug === set.slug);
   const what = part.name + (sl.count > 1 ? ` ×${sl.count}` : "");
-  afterPurchase(set.slug, complete);
-  toast(complete ? t("Куплено: {0}. Комплект «{1}» собран.", what, set.title) : t("Куплено: {0}. Часть занесена в инвентарь.", what),
-    { label: t("Отменить"), run: () => undoBought(set.slug, part, sl.count) });
+  afterPurchase(set.slug, !row);
+  let text;
+  if (reached) text = t("Куплено: {0}. Цель достигнута: «{1}» — {2}.", what, set.title, tn("# комплект|# комплекта|# комплектов", reached.target));
+  else if (goal && row) text = t("Куплено: {0}. До цели осталось докупить: {1}.", what, tn("# часть|# части|# частей", row.missing_count));
+  else text = complete ? t("Куплено: {0}. Комплект «{1}» собран.", what, set.title) : t("Куплено: {0}. Часть занесена в инвентарь.", what);
+  toast(text, { label: t("Отменить"), run: () => undoBought(set.slug, part, sl.count, reached ? goal : null) });
 }
-async function undoBought(setSlug, part, count) {
-  try { S.data = await post("/api/inventory/bought", { slug: part.slug, count, undo: true }); }
-  catch (err) { toast(err.message); return; }
+async function undoBought(setSlug, part, count, goal) {
+  try {
+    S.data = await post("/api/inventory/bought", { slug: part.slug, count, undo: true });
+    // the goal that purchase had closed comes back with the part going out
+    if (goal) S.data = await post("/api/goals/set", { slug: setSlug, target: goal.target, note: goal.note });
+  } catch (err) { toast(err.message); return; }
   afterPurchase(setSlug, false);
   toast(t("Покупка отменена: часть убрана из инвентаря"));
 }
 // the inventory changed through a purchase (or its undoing): show it, and do not announce it as news
-function afterPurchase(setSlug, complete) {
+function afterPurchase(setSlug, gone) {
   S.parts.delete("missing:" + setSlug);             // what this set lacks is different now
-  if (complete) S.open.delete(setSlug);             // it has moved to the complete sets
+  if (gone) S.open.delete(setSlug);                 // it has left this list: the set is complete, the goal is reached
   render();
   queueMarket(false);                               // a set that has just become complete has no price yet
-  const still = S.data.partial.find((x) => x.slug === setSlug);
+  const still = nearSets().find((x) => x.slug === setSlug);
   if (still && S.open.has(setSlug)) loadParts(still, "missing", false);
   ownUpdateSeen();
 }
@@ -587,9 +609,13 @@ function partsPanel(set, scope) {
   const list = h("div", { class: "parts" }, set.parts.map((p) => {
     const [dotCls, availText] = AVAIL[p.availability] || AVAIL.unknown;
     const lacks = scope === "missing" && p.missing > 0;
+    const row = priceOf[p.slug];
     let priceText = "";
     if (pm && pm.state === "loading" && (scope === "all" || lacks)) priceText = h("span", { class: "skeleton", style: "width:44px" });
-    else if (priceOf[p.slug]) priceText = priceOf[p.slug].price != null ? pl(priceOf[p.slug].price) : "—";
+    else if (row && lacks && row.units > 1 && row.cost != null) {
+      // several of one part: what they cost together, the cheapest offers first
+      priceText = [h("div", null, (row.exact ? "" : "≈ ") + pl(row.cost)), h("div", { class: "sub" }, t("за {0} шт.", row.units))];
+    } else if (row) priceText = row.price != null ? pl(row.price) : "—";
     const line = h("div", { class: "part" },
       thumb(p.thumb, true),
       h("div", null,
@@ -609,14 +635,44 @@ function partsPanel(set, scope) {
     const buyMax = m && m.state === "done" && m.data.price ? m.data.price.buy_max : null;
     if (buyMax != null) totals.append(h("span", null, t("Покупают за: "), h("b", null, pl(buyMax))));
   } else {
+    const plan = pm && pm.state === "done" ? pm.data.plan : null;
     if (pm && pm.state === "done") {
-      totals.append(h("span", null, t("Докупить недостающее: "), h("b", null, pm.data.total != null ? pl(pm.data.total) : t("нет предложений"))));
+      totals.append(h("span", null, t("Докупить недостающее: "),
+        h("b", null, pm.data.total != null ? (plan && !plan.exact ? "≈ " : "") + pl(pm.data.total) : t("нет предложений"))));
     }
-    if (setPrice != null) totals.append(h("span", null, t("Готовый комплект стоит: "), h("b", null, pl(setPrice))));
+    if (plan && plan.sets_value != null && plan.target > 1) {
+      totals.append(h("span", null, t("Комплекты дадут: "), h("b", null, pl(plan.sets_value)), " ", t("({0} × {1} пл)", plan.target, fmt(plan.set_price))));
+    } else if (setPrice != null) totals.append(h("span", null, t("Готовый комплект стоит: "), h("b", null, pl(setPrice))));
+    if (plan && plan.profit != null) {
+      totals.append(h("span", null, t("Выгода закупки: "),
+        h("b", { class: plan.profit > 0 ? "plus" : plan.profit < 0 ? "minus" : "" }, signed(plan.profit) + " " + t("пл"))));
+    }
   }
   return h("div", { class: "panel" },
     h("div", { class: "panel-title" }, h("span", null, t("Состав комплекта")), h("span", null, t("цены частей — минимальные у продавцов в игре"))),
-    list, totals.childNodes.length ? totals : null);
+    list, foundryBlock(set), totals.childNodes.length ? totals : null);
+}
+/* Akbronco, Aklex, Akmagnus and Akvasto Prime: the market's set is a blueprint and a link, the Foundry
+   also takes two built pistols -- a set of their own.  The set is shown as it is traded, and what
+   the building needs on top of it stands in a block of its own, so that neither is mistaken for the other. */
+function foundryBlock(set) {
+  const needs = set.built_from || [], uses = set.used_in || [];
+  if (!needs.length && !uses.length) return null;
+  if (!needs.length) {
+    return h("div", { class: "foundry" }, uses.map((u) => h("div", { class: "sub" },
+      t("Из этого оружия строится {0}: на одно нужно {1} построенных.", u.title, u.count))));
+  }
+  return h("div", { class: "foundry" },
+    h("div", { class: "panel-title" }, h("span", null, t("Для постройки в Кузнице ещё нужно")), h("span", null, t("в комплект на warframe.market не входит"))),
+    h("div", { class: "parts" }, needs.map((n) => h("div", { class: "part" },
+      thumb(n.thumb, true),
+      h("div", null,
+        h("div", { class: "part-name", title: n.title_en }, `${n.title} ×${n.count}`),
+        h("div", { class: "part-meta" }, t("построенное оружие"))),
+      // the arsenal is out of the app's sight: only what the parts in the inventory are enough for
+      h("div", { class: "have num" + (n.ready < n.count ? " lack" : "") },
+        n.ready >= n.count ? t("ваших частей хватает") : t("ваших частей хватает на {0} из {1}", n.ready, n.count))))),
+    h("div", { class: "sub" }, t("На warframe.market комплект этого оружия — только чертёж и связь: так его продают и покупают, и цены здесь относятся к нему. Построенное оружие Кузница берёт отдельно: у него свой комплект.")));
 }
 function chartPanel(set) {
   const m = S.market.get(set.slug);
@@ -662,17 +718,27 @@ function detail(set, scope) {
   const left = h("div", null);
   if (set.mastery && set.mastery.warn && set.complete > 0) {
     left.append(h("div", { class: "callout" }, icon("alert"),
-      h("div", null, t("Этот комплект у вас не освоен. Если продать его сейчас, очки мастерства за него придётся добывать заново — сначала постройте и прокачайте."))));
+      h("div", null, t("Этот комплект у вас не освоен. Если продать его сейчас, очки мастерства за него придётся добывать заново — сначала постройте и прокачайте."),
+        (set.built_from || []).length ? " " + t("Для постройки нужны ещё {0}.", set.built_from.map((n) => `${n.count} × ${n.title}`).join(", ")) : "")));
   }
   const pm = scope === "missing" ? S.parts.get("missing:" + set.slug) : null;
   if (partsStale(pm)) {
     left.append(h("div", { class: "callout" }, icon("alert"),
       h("div", null, t("Предложения запрошены {0}: продавцы могли выйти из игры, а цены — измениться. Обновите, прежде чем писать.", stampFmt.format(new Date(pm.data.oldest_at * 1000))))));
   }
+  if (set.goal && scope === "missing") {
+    left.append(h("div", { class: "goal-line" }, icon("flag"),
+      h("div", { class: "grow" },
+        h("b", null, tn("Цель: # комплект|Цель: # комплекта|Цель: # комплектов", set.goal.target)),
+        h("span", { class: "sub" }, " " + (set.complete ? t("сейчас собрано {0}", set.complete) : t("пока не собрано ни одного"))),
+        set.goal.note ? h("div", { class: "sub" }, set.goal.note) : null)));
+  }
   left.append(partsPanel(set, scope));
   const asking = Boolean(pm && pm.state === "loading");
   left.append(h("div", { class: "actions" },
     h("a", { class: "link", href: set.market_url, target: "_blank", rel: "noopener" }, icon("external"), t("Открыть на warframe.market")),
+    h("button", { class: "btn subtle", title: t("Записать, сколько полных комплектов вы хотите: программа посчитает, что докупить и что это даст"),
+      onclick: () => openSetGoal(set.slug) }, icon("flag"), set.goal ? t("Изменить цель") : t("Поставить цель")),
     scope === "missing" ? h("button", { class: "btn subtle", disabled: asking,
       title: t("Заново запросить предложения по недостающим частям: продавцы меняются каждую минуту"),
       onclick: () => loadParts(set, "missing", true) }, icon("refresh", asking ? "spin" : ""), asking ? t("Запрашиваю…") : t("Обновить продавцов")) : null,
@@ -746,32 +812,66 @@ function setPriceOf(slug) {
   const lite = S.lite.get(slug);
   return lite && lite.price ? lite.price.value : null;
 }
-function buyCell(set) {
+/* The rows of «Почти собраны»: the sets that are not complete yet, and the sets with a goal -- "I want
+   this many full copies" -- which may be complete already (they come in goal_sets).  Every row says
+   what the missing parts cost, what the finished sets sell for and what the purchase itself brings.
+   The server sends these numbers with the list, as the market named them last (no request is made
+   for that); a row asked about in this session shows the fresh answer instead. */
+const nearSets = () => [...(S.data.goal_sets || []), ...S.data.partial];
+function planOf(set) {
   const pm = S.parts.get("missing:" + set.slug);
-  const cell = h("div", { class: "c-buy" });
-  if (!pm) cell.append(h("span", { class: "dim" }, "—"));
-  else if (pm.state === "loading") cell.append(h("span", { class: "skeleton", style: "width:60px;height:18px" }));
-  else if (pm.state === "error") cell.append(h("span", { class: "dim" }, t("нет данных")));
-  else if (pm.data.total == null) cell.append(h("span", { class: "dim" }, t("нет предложений")));
-  else cell.append(h("div", { class: "price num", style: "font-size:16px" }, "≈ " + fmt(pm.data.total), h("span", { class: "unit" }, t("пл"))));
-  const whole = setPriceOf(set.slug);
-  if (pm && pm.state === "done" && whole != null) cell.append(h("div", { class: "sub num", title: t("Минимальная цена готового комплекта") }, t("комплект: {0} пл", fmt(whole))));
-  return cell;
+  if (pm && pm.state === "done" && pm.data.plan) return { plan: pm.data.plan, loading: false };
+  return { plan: set.plan || null, loading: Boolean(pm && pm.state === "loading") };
+}
+const planOld = (p) => Boolean(p && p.oldest_at && Date.now() / 1000 - p.oldest_at > p.ttl_orders);
+const signed = (n) => (n > 0 ? "+" : n < 0 ? MINUS : "") + fmt(Math.abs(n));
+function moneyCells(set) {
+  const { plan, loading } = planOf(set);
+  const old = planOld(plan) ? " old" : "";
+  const when = plan && plan.oldest_at ? t("Цены от {0}", stampFmt.format(new Date(plan.oldest_at * 1000))) : "";
+  // data-label: the name of the column, shown inside the cell when the window is too narrow for the heads
+  const buy = h("div", { class: "c-buy" + old, title: when, "data-label": t("Докупить") });
+  const get = h("div", { class: "c-get" + old, title: when, "data-label": t("Комплекты дадут") });
+  const gain = h("div", { class: "c-gain" + old, title: when, "data-label": t("Выгода закупки") });
+  const wait = () => h("span", { class: "skeleton", style: "width:60px;height:18px" });
+  const none = (text, title) => h("span", { class: "dim", title: title || when }, text);
+  const sum = (value, cls) => h("div", { class: "price num" + (cls ? " " + cls : "") }, value, h("span", { class: "unit" }, t("пл")));
+  const under = (text) => h("div", { class: "sub num" }, text);
+  const put = (cell, ...kids) => appendKids(cell, kids);         // skips what is not there, unlike the DOM's own append
+  if (!plan) { for (const cell of [buy, get, gain]) put(cell, none("—")); return [buy, get, gain]; }
+  // what the missing parts cost
+  if (plan.buy != null) put(buy, sum((plan.exact ? "" : "≈ ") + fmt(plan.buy)), under(tn("# часть|# части|# частей", plan.units)));
+  else if (loading) put(buy, wait());
+  else if (plan.asked < plan.kinds) put(buy, none("—", t("Цены частей ещё не запрашивались: нажмите «Обновить цены»")));
+  else put(buy, none(t("нет предложений")));
+  // what the finished sets sell for
+  if (plan.sets_value != null) put(get, sum(fmt(plan.sets_value)), plan.target > 1 ? under(t("{0} × {1} пл", plan.target, fmt(plan.set_price))) : null);
+  else if (loading) put(get, wait());
+  else put(get, none(plan.set_at ? t("нет предложений") : "—"));
+  // what the purchase itself brings: the copies it adds, less what is spent
+  if (plan.profit != null) {
+    put(gain, sum(signed(plan.profit), plan.profit > 0 ? "plus" : plan.profit < 0 ? "minus" : ""),
+      plan.new !== plan.target ? under(tn("# новый: {0} пл|# новых: {0} пл|# новых: {0} пл", plan.new, fmt(plan.new_value))) : null);
+  } else if (loading) put(gain, wait());
+  else put(gain, none("—"));
+  return [buy, get, gain];
 }
 function partialRow(set) {
   const open = S.open.has(set.slug);
-  const need = set.parts.reduce((a, p) => a + p.quantity, 0);
-  const have = set.parts.reduce((a, p) => a + Math.min(p.owned, p.quantity), 0);
+  const aim = set.target || 1;                    // the copies the row is about: the goal, or one more
+  const need = set.parts.reduce((a, p) => a + p.quantity * aim, 0);
+  const have = set.parts.reduce((a, p) => a + Math.min(p.owned, p.quantity * aim), 0);
   const missing = set.parts.filter((p) => p.missing > 0);
   return h("div", { class: "row" + (open ? " open" : ""), "data-slug": set.slug },
     rowHead(set, "missing", [
       setNameCell(set),
-      h("div", { class: "meter", title: t("Собрано {0} из {1} частей", have, need) },
-        h("div", { class: "meter-track" }, h("div", { class: "meter-fill", style: `width:${Math.round(have / need * 100)}%` })),
-        h("span", { class: "meter-text num" }, t("{0} из {1}", have, need))),
-      h("div", { class: "c-missing missing" }, missing.map((p) => h("span", { class: "chip", title: p.name }, p.label + (p.missing > 1 ? ` ×${p.missing}` : "")))),
+      h("div", { class: "c-progress" },
+        h("div", { class: "meter", title: t("Собрано {0} из {1} частей", have, need) },
+          h("div", { class: "meter-track" }, h("div", { class: "meter-fill", style: `width:${Math.round(have / need * 100)}%` })),
+          h("span", { class: "meter-text num" }, t("{0} из {1}", have, need))),
+        h("div", { class: "c-missing missing" }, missing.map((p) => h("span", { class: "chip", title: p.name }, p.label + (p.missing > 1 ? ` ×${p.missing}` : ""))))),
       vaultCell(set),
-      buyCell(set),
+      moneyCells(set),
     ]),
     open ? detail(set, "missing") : null);
 }
@@ -779,12 +879,14 @@ function refreshRow(slug) {
   if (!S.data || (S.tab !== "complete" && S.tab !== "partial")) return;      // other tabs draw their own rows
   const old = document.querySelector(`.row[data-slug="${slug}"]`);
   if (!old) return;
-  const inComplete = S.data.complete.find((x) => x.slug === slug);
-  const set = inComplete || S.data.partial.find((x) => x.slug === slug);
-  if (!set) return;
-  const tabNow = S.tab === "partial" ? "partial" : "complete";
-  if ((tabNow === "complete") !== Boolean(inComplete)) return;
-  old.replaceWith(inComplete ? completeRow(set) : partialRow(set));
+  // a set with a goal may stand on both tabs: complete copies on one, what the goal still lacks on the other
+  if (S.tab === "complete") {
+    const set = S.data.complete.find((x) => x.slug === slug);
+    if (set) old.replaceWith(completeRow(set));
+    return;
+  }
+  const set = nearSets().find((x) => x.slug === slug);
+  if (set) old.replaceWith(partialRow(set));
 }
 
 // ----------------------------------------------------------------- sorting & filtering
@@ -821,7 +923,10 @@ function sortSets(list, tab) {
     else cmp = num((x) => marketValue(x, (d) => (d.trend ? d.trend.change : null)));
   } else if (key === "vault") cmp = (a, b) => (VAULT_ORDER[a.vault.state] - VAULT_ORDER[b.vault.state]) * mul || byName(a, b);
   else if (key === "missing") cmp = (a, b) => (a.missing_count - b.missing_count) * mul || byName(a, b);
-  else if (key === "buy") cmp = num((x) => { const pm = S.parts.get("missing:" + x.slug); return pm && pm.state === "done" ? pm.data.total : null; });
+  else if (key === "buy" || key === "get" || key === "gain") {
+    const field = { buy: "buy", get: "sets_value", gain: "profit" }[key];
+    cmp = num((x) => { const p = planOf(x).plan; return p ? p[field] : null; });
+  }
   else cmp = byName;
   return [...list].sort(cmp);
 }
@@ -831,7 +936,7 @@ function sortButton(tab, key, label, title) {
   return h("button", {
     class: "sort", title: title || "", "aria-sort": active ? (cur.dir === "asc" ? "ascending" : "descending") : "none",
     onclick: () => {
-      const firstDir = key === "name" || key === "missing" || key === "vault" || key === "buy" || (tab === "ducats" && key === "price") ? "asc" : "desc";
+      const firstDir = key === "name" || key === "missing" || key === "vault" || key === "buy" || (tab === "ducats" && key === "price") ? "asc" : "desc";      // "get" and "gain": the most first
       S.sort[tab] = active ? { key, dir: cur.dir === "asc" ? "desc" : "asc" } : { key, dir: firstDir };
       renderView();
     },
@@ -878,50 +983,224 @@ function viewComplete() {
 }
 function viewPartial() {
   const d = S.data;
-  if (!d.partial.length) return emptyState(t("Начатых комплектов нет"), d.inventory.distinct ? t("Все ваши части уже складываются в полные комплекты.") : t("Сначала добавьте инвентарь."), false);
-  let list = d.partial.filter(matchesQuery);
+  const goalBtn = h("button", { class: "btn primary", title: t("Записать, сколько полных комплектов вы хотите: программа посчитает, что докупить и что это даст"),
+    onclick: () => openSetGoal(null) }, icon("flag"), h("span", null, t("Цель по комплекту")));
+  if (!nearSets().length) {
+    return h("div", null, d.inventory.distinct ? h("div", { class: "inv-tools" }, goalBtn) : null,
+      emptyState(t("Начатых комплектов нет"), d.inventory.distinct ? t("Все ваши части уже складываются в полные комплекты.") : t("Сначала добавьте инвентарь."), false));
+  }
+  // the goals stand first, whatever the filter; the rest is the list as it always was
+  const aims = nearSets().filter((x) => x.goal && matchesQuery(x)).sort((a, b) => a.title.localeCompare(b.title, LOCALE));
+  let list = d.partial.filter((x) => !x.goal && matchesQuery(x));
   if (S.nearFilter !== "all") list = list.filter((x) => x.missing_count <= Number(S.nearFilter));
   list = sortSets(list, "partial");
+  // a goal is asked about by itself -- goals are few; the other rows wait for the button
+  for (const g of aims) if (!S.parts.has("missing:" + g.slug)) loadParts(g, "missing", false);
   const select = h("select", { class: "select", "aria-label": t("Сколько частей не хватает"), onchange: (e) => { S.nearFilter = e.target.value; renderView(); } },
     [["all", t("Не хватает: сколько угодно")], ["1", t("Не хватает 1 части")], ["2", t("Не хватает до 2 частей")], ["3", t("Не хватает до 3 частей")]]
       .map(([v, text]) => h("option", { value: v, selected: S.nearFilter === v }, text)));
+  const shown = [...aims, ...list];
   const bq = S.buyQueue;
-  const buyBtn = h("button", { class: "btn ghost", onclick: () => (bq.running ? stopBuyQueue() : runBuyQueue(list)) },
+  const buyBtn = h("button", { class: "btn ghost", id: "btn-buy-queue", title: t("Спросить маркет о недостающих частях и о цене комплекта для каждой строки списка"),
+    onclick: () => (bq.running ? stopBuyQueue() : runBuyQueue(shown)) },
     icon(bq.running ? "close" : "refresh"),
-    h("span", null, bq.running ? t("Остановить ({0} из {1})", bq.done, bq.total) : t("Узнать цены недостающих частей")));
-  const tools = h("div", { class: "inv-tools" }, select, buyBtn,
-    h("span", { class: "sub" }, t("Запросы идут по одному, не чаще двух в секунду.")));
+    h("span", null, bq.running ? t("Остановить ({0} из {1})", bq.done, bq.total) : t("Обновить цены")));
+  const ages = shown.map((x) => { const p = planOf(x).plan; return p ? p.oldest_at : null; }).filter(Boolean);
+  const note = ages.length
+    ? t("Цены — как маркет назвал их в прошлый раз, самые старые от {0}. «Обновить цены» спросит заново: по одному запросу, не чаще двух в секунду.", stampFmt.format(new Date(Math.min(...ages) * 1000)))
+    : t("Цен пока нет: нажмите «Обновить цены». Запросы идут по одному, не чаще двух в секунду.");
+  const tools = h("div", { class: "inv-tools" }, goalBtn, select, buyBtn, h("span", { class: "sub" }, note));
   const card = h("div", { class: "card partial" },
     h("div", { class: "cols" },
       sortButton("partial", "name", t("Комплект")),
       sortButton("partial", "missing", t("Собрано"), t("Сначала те, до которых ближе всего")),
-      h("span", null, t("Не хватает")),
       sortButton("partial", "vault", t("В хранилище")),
-      sortButton("partial", "buy", t("Докупить"), t("Минимальные цены недостающих частей у продавцов в игре")),
+      sortButton("partial", "buy", t("Докупить"), t("Сколько стоят недостающие части у самых дешёвых продавцов в игре")),
+      sortButton("partial", "get", t("Комплекты дадут"), t("Минимальная цена готового комплекта, умноженная на число комплектов")),
+      sortButton("partial", "gain", t("Выгода закупки"), t("Что дадут новые комплекты, минус трата на докупку")),
       h("span")),
-    list.length ? list.map(partialRow) : h("div", { class: "empty small" }, h("p", null, t("Под этот фильтр ничего не подходит."))));
+    aims.length ? [h("div", { class: "group-label" }, icon("flag"), t("Мои цели")), aims.map(partialRow)] : null,
+    aims.length && list.length ? h("div", { class: "group-label" }, t("Остальные начатые комплекты")) : null,
+    list.length ? list.map(partialRow)
+      : aims.length ? null : h("div", { class: "empty small" }, h("p", null, t("Под этот фильтр ничего не подходит."))));
   return h("div", null, tools, card);
 }
 function stopBuyQueue() { S.buyQueue.gen++; S.buyQueue.running = false; renderView(); }
 async function runBuyQueue(list) {
   const bq = S.buyQueue;
   const gen = ++bq.gen;
-  const todo = list.filter((x) => { const pm = S.parts.get("missing:" + x.slug); return !pm || pm.state === "error"; });
+  // what was asked in this session and has not gone old stays as it is; the server itself answers
+  // from what it remembers while that is fresh, so a second press right away costs no request
+  const todo = list.filter((x) => { const pm = S.parts.get("missing:" + x.slug); return !pm || pm.state === "error" || partsStale(pm); });
   if (!todo.length) { toast(t("Цены уже загружены.")); return; }
   Object.assign(bq, { running: true, done: 0, total: todo.length });
   renderView();
   for (const set of todo) {
     if (gen !== bq.gen) return;
-    if (setPriceOf(set.slug) == null && !S.lite.has(set.slug)) {
-      // one extra request: what the finished set sells for, to weigh against buying the parts
-      try { S.lite.set(set.slug, await api(`/api/market?slug=${set.slug}&lite=1`)); } catch (e) { /* shown as missing */ }
-    }
-    await loadParts(set, "missing", false);
+    await loadParts(set, "missing", false);          // the parts and the set itself: one answer of the server
     bq.done++;
-    const label = document.querySelector(".inv-tools .btn span:not(.ico)");
+    const label = document.querySelector("#btn-buy-queue span:not(.ico)");
     if (label && gen === bq.gen) label.textContent = t("Остановить ({0} из {1})", bq.done, bq.total);
   }
   if (gen === bq.gen) { bq.running = false; renderView(); }
+}
+
+// ----------------------------------------------------------------- a goal: "I want this many full copies"
+/* The dialog a goal is written down in.  The user picks a set and a number; the app counts from the
+   inventory what is missing for that many copies and asks the market what those parts cost and what
+   the finished sets sell for -- before anything is saved, so the choice is made with the money in sight. */
+const SG = { slug: null, target: 1, note: "", data: null, state: "idle", error: "", query: "", saving: false, gen: 0, timer: 0 };
+function openSetGoal(slug) {
+  if (S.data.demo) { toast(t("Сейчас показан пример. Уберите его, чтобы добавить своё.")); return; }
+  const dlg = $("#dlg-setgoal");
+  clearTimeout(SG.timer);
+  Object.assign(SG, { slug: null, target: 1, note: "", data: null, state: "idle", error: "", query: "", saving: false, gen: SG.gen + 1 });
+  if (!dlg.open) dlg.showModal();
+  if (slug) { pickGoalSet(slug); return; }
+  renderSetGoal();
+  if (!C.data || C.stale) loadCollection().then(renderSetGoal);
+}
+function pickGoalSet(slug) {
+  const known = [...nearSets(), ...S.data.complete].find((x) => x.slug === slug);
+  const listed = (C.data || []).find((x) => x.slug === slug);
+  const have = known ? known.complete : listed ? listed.complete : 0;
+  Object.assign(SG, { slug, data: null, error: "", target: known && known.goal ? known.goal.target : have + 1, note: known && known.goal ? known.goal.note : "" });
+  loadGoalPreview();
+}
+async function loadGoalPreview() {
+  const gen = ++SG.gen;
+  SG.state = "loading";
+  renderSetGoal();
+  try {
+    const data = await api(`/api/goals/preview?slug=${SG.slug}&target=${SG.target}`);
+    if (gen !== SG.gen) return;
+    Object.assign(SG, { data, state: "done", target: data.market.target });
+  } catch (err) {
+    if (gen !== SG.gen) return;
+    Object.assign(SG, { state: "error", error: err.message });
+  }
+  renderSetGoal();
+}
+function setGoalTarget(n) {
+  const least = SG.data ? SG.data.set.complete + 1 : 1;
+  const next = Math.max(least, Math.min(99, n));
+  if (next === SG.target) return;
+  SG.target = next;
+  renderSetGoal();                                   // the number changes at once, the money follows
+  clearTimeout(SG.timer);
+  SG.timer = setTimeout(loadGoalPreview, 350);
+}
+async function saveSetGoal() {
+  const set = SG.data.set;
+  SG.saving = true;
+  renderSetGoal();
+  try { S.data = await post("/api/goals/set", { slug: SG.slug, target: SG.target, note: SG.note }); }
+  catch (err) { SG.saving = false; toast(err.message); renderSetGoal(); return; }
+  S.parts.delete("missing:" + SG.slug);              // the row is about other numbers now
+  $("#dlg-setgoal").close();
+  S.tab = "partial";
+  try { localStorage.setItem("primesets-tab", "partial"); } catch (e) { /* ignore */ }
+  render();
+  toast(t("Цель записана: «{0}» — {1}.", set.title, tn("# комплект|# комплекта|# комплектов", SG.target)));
+}
+async function removeSetGoal(slug, title) {
+  try { S.data = await post("/api/goals/remove", { slug }); }
+  catch (err) { toast(err.message); return; }
+  S.parts.delete("missing:" + slug);
+  if (!nearSets().some((x) => x.slug === slug)) S.open.delete(slug);
+  if ($("#dlg-setgoal").open) $("#dlg-setgoal").close();
+  render();
+  toast(t("Цель снята: «{0}».", title));
+}
+function goalPicker() {
+  const q = fold(SG.query.trim());
+  const all = C.data || [];
+  const found = (q ? all.filter((x) => q.split(/\s+/).every((w) => fold(x.title + " " + x.title_en).includes(w))) : all).slice(0, 60);
+  const input = h("input", { class: "text-input", type: "search", placeholder: t("Название комплекта"), autocomplete: "off", spellcheck: "false", value: SG.query,
+    "aria-label": t("Название комплекта"),
+    oninput: (e) => { SG.query = e.target.value; renderSetGoal(); },
+    onkeydown: (e) => { if (e.key === "Enter" && found.length) { e.preventDefault(); pickGoalSet(found[0].slug); } } });
+  const list = h("div", { class: "goal-pick" }, found.map((x) => h("button", { class: "goal-option", onclick: () => pickGoalSet(x.slug) },
+    thumb(x.thumb, true),
+    h("span", { class: "grow" }, x.title),
+    h("span", { class: "sub num" }, x.complete ? tn("собран # комплект|собрано # комплекта|собрано # комплектов", x.complete) : t("частей {0} из {1}", x.have, x.need)))));
+  return [
+    h("div", { class: "sub" }, t("Выберите комплект — программа посчитает по вашему инвентарю, каких частей не хватит, сколько они стоят и что дадут готовые комплекты.")),
+    input,
+    !C.data ? h("div", { class: "sub" }, C.error || t("Загружаю список комплектов…"))
+      : found.length ? list : h("div", { class: "sub" }, t("Такого комплекта нет в справочнике")),
+  ];
+}
+function goalForm() {
+  const d = SG.data;
+  if (!d) {
+    return SG.state === "error" ? [h("div", { class: "callout" }, icon("alert"), h("div", null, SG.error)),
+      h("div", { class: "dlg-foot" }, h("button", { class: "btn ghost", onclick: () => $("#dlg-setgoal").close() }, t("Отмена")))]
+      : [h("span", { class: "skeleton", style: "width:100%;height:160px" })];
+  }
+  const set = d.set, market = d.market, plan = market.plan;
+  const settled = SG.state === "done" && market.target === SG.target;       // the money below is for the number shown
+  const priceOf = {};
+  for (const row of market.parts) priceOf[row.slug] = row;
+  const parts = h("div", { class: "parts goal-parts" + (settled ? "" : " waiting") }, set.parts.map((p) => {
+    const row = priceOf[p.slug];
+    const lack = settled ? p.missing : Math.max(0, p.quantity * SG.target - p.owned);
+    return h("div", { class: "part" },
+      thumb(p.thumb, true),
+      h("div", null, h("div", { class: "part-name", title: p.en }, p.label), h("div", { class: "part-meta" }, t("есть {0}", p.owned))),
+      h("div", { class: "have num" + (lack ? " lack" : "") }, lack ? t("докупить {0}", lack) : h("span", { class: "dim" }, t("хватает"))),
+      h("div", { class: "part-price num" }, !lack ? "" : !settled || !row ? h("span", { class: "skeleton", style: "width:44px" })
+        : row.cost != null ? (row.exact ? "" : "≈ ") + pl(row.cost) : h("span", { class: "dim" }, t("нет предложений"))));
+  }));
+  const cell = (label, value, sub, cls) => h("div", null, h("div", { class: "lbl" }, label),
+    h("div", { class: "val num" + (cls ? " " + cls : "") }, settled ? value : h("span", { class: "skeleton", style: "width:70px;height:20px" })),
+    h("div", { class: "sub num" }, settled ? sub || "" : ""));
+  const sum = h("div", { class: "goal-sum" },
+    cell(t("Докупить"), plan.buy != null ? (plan.exact ? "" : "≈ ") + pl(plan.buy) : "—",
+      plan.buy != null ? tn("# часть|# части|# частей", plan.units) : t("нет предложений")),
+    cell(t("Комплекты дадут"), plan.sets_value != null ? pl(plan.sets_value) : "—",
+      plan.sets_value != null ? t("{0} × {1} пл", plan.target, fmt(plan.set_price)) : t("комплект сейчас никто не продаёт")),
+    cell(t("Выгода закупки"), plan.profit != null ? signed(plan.profit) + " " + t("пл") : "—",
+      plan.profit != null && plan.new !== plan.target ? tn("# новый: {0} пл|# новых: {0} пл|# новых: {0} пл", plan.new, fmt(plan.new_value)) : "",
+      plan.profit > 0 ? "plus" : plan.profit < 0 ? "minus" : ""));
+  const notes = [];
+  if (settled && plan.buy != null && !plan.exact) notes.push(t("Знак ≈: в игре сейчас продают меньше штук, чем нужно, — остаток посчитан по самой дорогой из увиденных цен."));
+  if (settled && market.errors && market.errors.length) notes.push(t("warframe.market ответил не на всё — цены неполные."));
+  if ((set.built_from || []).length) {
+    notes.push(t("Это комплект для продажи: чертёж и связь. Чтобы построить оружие, на каждое нужны ещё {0}.", set.built_from.map((n) => `${n.count} × ${n.title}`).join(", ")));
+  }
+  const note = h("input", { class: "text-input", type: "text", maxlength: "200", placeholder: t("Заметка для себя — необязательно"), value: SG.note,
+    "aria-label": t("Заметка для себя — необязательно"), oninput: (e) => { SG.note = e.target.value; } });
+  return [
+    h("div", { class: "goal-set" }, thumb(set.thumb),
+      h("div", { class: "grow" }, h("div", { class: "item-title" }, set.title),
+        h("div", { class: "sub" }, set.complete ? tn("сейчас собран # комплект|сейчас собрано # комплекта|сейчас собрано # комплектов", set.complete) : t("пока не собрано ни одного"))),
+      h("button", { class: "link-btn", onclick: () => { Object.assign(SG, { slug: null, data: null, gen: SG.gen + 1 }); renderSetGoal(); if (!C.data || C.stale) loadCollection().then(renderSetGoal); } },
+        t("Другой комплект"))),
+    h("div", { class: "goal-want" }, h("b", null, t("Хочу полных комплектов")),
+      h("span", { class: "stepper" },
+        h("button", { class: "step", "aria-label": t("Меньше"), disabled: SG.target <= set.complete + 1, onclick: () => setGoalTarget(SG.target - 1) }, icon("minus")),
+        h("span", { class: "qty" }, String(SG.target)),
+        h("button", { class: "step", "aria-label": t("Больше"), disabled: SG.target >= 99, onclick: () => setGoalTarget(SG.target + 1) }, icon("plus")))),
+    parts, sum,
+    notes.length ? h("div", { class: "sub" }, notes.join(" ")) : null,
+    note,
+    h("div", { class: "dlg-foot" },
+      set.goal ? h("button", { class: "btn subtle", onclick: () => removeSetGoal(set.slug, set.title) }, t("Снять цель")) : null,
+      h("span", { class: "grow" }),
+      h("button", { class: "btn ghost", onclick: () => $("#dlg-setgoal").close() }, t("Отмена")),
+      h("button", { class: "btn primary", disabled: SG.saving || !settled, onclick: saveSetGoal }, icon("check"), h("span", null, set.goal ? t("Сохранить цель") : t("Записать цель")))),
+  ];
+}
+function renderSetGoal() {
+  const dlg = $("#dlg-setgoal");
+  if (!dlg.open) return;
+  const typing = dlg.querySelector('input[type="search"]') === document.activeElement;
+  const noting = dlg.querySelector('input[type="text"]') === document.activeElement;
+  const body = h("div", { class: "dlg-body" }, SG.slug ? goalForm() : goalPicker());
+  dlg.replaceChildren(h("div", { class: "dlg-head" }, h("h2", null, t("Цель по комплекту")), closeButton(dlg)), body);
+  const field = dlg.querySelector(SG.slug ? 'input[type="text"]' : 'input[type="search"]');
+  if (field && (SG.slug ? noting : typing || !SG.query)) { field.focus(); const end = field.value.length; try { field.setSelectionRange(end, end); } catch (e) { /* not a text field */ } }
 }
 
 function viewParts() {
@@ -1017,11 +1296,15 @@ function collectionTile(s) {
       h("div", { class: "meter-track" }, h("div", { class: "meter-fill", style: `width:${Math.round(s.have / s.need * 100)}%` })),
       h("span", { class: "meter-text num" }, t("{0} из {1}", s.have, s.need)));
   } else stock = h("span", { class: "sub" }, t("частей нет"));
+  // a set of a blueprint and a link is not yet a weapon: the Foundry takes two built pistols as well
+  const needs = (s.built_from || []).map((n) => `${n.count} × ${n.title}`).join(", ");
   return h("div", { class: "col-tile" + (m.state === "mastered" ? " mastered" : "") + (s.complete ? " complete" : s.have ? "" : " none") },
     h("a", { class: "col-pic", href: s.market_url, target: "_blank", rel: "noopener", title: t("Открыть на warframe.market") }, thumb(s.thumb)),
     h("div", { class: "col-name", title: s.title_en }, s.title),
     h("div", { class: "col-meta" }, masteryChip(s) || h("span", { class: "chip quiet" }, m.label)),
-    h("div", { class: "col-stock" }, stock));
+    h("div", { class: "col-stock" }, stock),
+    needs ? h("div", { class: "sub", title: t("На warframe.market этот комплект — только чертёж и связь. Чтобы построить оружие в Кузнице, нужны ещё построенные: {0}.", needs) },
+      t("для постройки ещё {0}", needs)) : null);
 }
 function viewCollection() {
   if (C.stale && !C.loading) loadCollection();
@@ -2766,7 +3049,7 @@ function renderTabs() {
   const d = S.data;
   const tabs = [
     ["complete", t("Готовые комплекты"), d.complete.length],
-    ["partial", t("Почти собраны"), d.partial.length],
+    ["partial", t("Почти собраны"), nearSets().length],
     ["parts", t("Все части"), d.inventory.distinct],
     ["ducats", t("Дукаты"), D.list ? D.list.length : null],
     ["collection", t("Коллекция"), null],
@@ -2905,7 +3188,10 @@ function renderLegend() {
     h("div", null, h("h3", null, t("Дукатов за 1 платину")),
       t("Вкладка «Дукаты»: сколько дукатов дают все части комплекта в киоске (стоимость частей в дукатах — из данных warframe.market), делённое на цену комплекта — ту же минимальную цену продавца в игре. Учтены все комплекты справочника, а не только ваши. Цены запрашиваются по кнопке: это по одному запросу на комплект.")),
     h("div", null, h("h3", null, t("Полный комплект и освоение")),
-      t("Комплект считается по составу с warframe.market: если часть нужна в двух экземплярах, учитываются оба. Отметки «освоено» берутся с ваших скриншотов кузницы или профиля либо ставятся вручную — у Digital Extremes нет открытых данных об аккаунте.")),
+      t("Комплект считается по составу с warframe.market: если часть нужна в двух экземплярах, учитываются оба. Отметки «освоено» берутся с ваших скриншотов кузницы или профиля либо ставятся вручную — у Digital Extremes нет открытых данных об аккаунте."),
+      " ", t("Часть парного оружия — исключение: на warframe.market в его комплекте только чертёж и связь, а Кузнице нужны ещё два построенных пистолета, у которых свой комплект. Приложение считает и оценивает такой комплект так, как им торгуют, а что нужно для постройки сверх него, показывает пометкой у названия и отдельным блоком в составе.")),
+    h("div", null, h("h3", null, t("Почти собраны: трата и выгода")),
+      t("«Докупить» — сколько стоят недостающие части у самых дешёвых продавцов в игре: несколько одинаковых частей считаются по самым дешёвым предложениям подряд, а не как минимальная цена, умноженная на количество. Знак ≈ значит, что в игре продают меньше штук, чем нужно, и остаток посчитан по самой дорогой из увиденных цен. «Комплекты дадут» — минимальная цена готового комплекта, умноженная на число комплектов: у строки с целью это все комплекты цели, у остальных — один. «Выгода закупки» — что дадут новые комплекты, минус трата на докупку. Цены в списке — те, что маркет назвал в прошлый раз (дата видна при наведении, старые приглушены); комплекты с целью спрашиваются заново сами, остальные — кнопкой «Обновить цены». Цель — это ваша запись «хочу столько-то полных комплектов»: достигнутая цель снимается сама.")),
     h("div", null, h("h3", null, t("Моды Разлома")),
       t("Низ рынка — самая низкая цена, за которую мод Разлома для того же оружия выставлен на warframe.market с выкупом; рядом — самая низкая у продавцов, которые сейчас в сети. Это не оценка вашего мода: его характеристики не учитываются. Запросы об этих объявлениях идут не чаще одного в {0} секунд (правила сайта разрешают 10 в минуту), ответы хранятся {1} минут.",
         lim.contract_interval, Math.round(lim.ttl_rivens / 60))),
@@ -2931,9 +3217,19 @@ function renderView() {
   view.replaceChildren(S.tab === "partial" ? viewPartial() : S.tab === "parts" ? viewParts() : S.tab === "ducats" ? viewDucats()
     : S.tab === "collection" ? viewCollection() : S.tab === "rivens" ? viewRivens() : S.tab === "relics" ? viewRelics() : viewComplete());
 }
+// a goal the inventory has reached is taken off by the server; the page is told once and says so
+function announceGoals() {
+  const reached = S.data.goals_reached || [];
+  if (!reached.length) return;
+  S.data.goals_reached = [];
+  toast(reached.length === 1
+    ? t("Цель достигнута: «{0}» — {1}.", reached[0].title, tn("# комплект|# комплекта|# комплектов", reached[0].target))
+    : t("Цели достигнуты: {0}.", reached.map((g) => g.title).join(", ")));
+}
 function render() {
   if (!S.data) return;
   C.stale = true;                     // the inventory or the mastery marks may have changed: the collection is asked for anew
+  announceGoals();
   renderStatus(); renderBanners(); renderTiles(); renderTabs(); renderView(); renderLegend();
   $("#btn-prices").disabled = !S.data.complete.length && !["ducats", "rivens", "relics"].includes(S.tab);
 }
@@ -3004,7 +3300,7 @@ async function uploadScreenshots(list, kind) {
   return ok;
 }
 
-const R = { state: null, mode: null, timer: 0, loginUntil: 0, busy: false, showAll: false, zoom: null };
+const R = { state: null, mode: null, timer: 0, loginUntil: 0, busy: false, showAll: false, zoom: null, pick: null, pickText: "", pickFocus: false };
 async function refreshRecognize(force) {
   try {
     R.state = await api("/api/recognize" + (force ? "?refresh=1" : ""));
@@ -3044,8 +3340,9 @@ async function recognizeAction(path, payload) {
   }
 }
 
-// who reads the screenshots: the connection chosen in the settings
+// who reads the screenshots: the built-in reading (prime parts only) or the connection chosen in the settings
 const PROVIDER = {
+  local: { title: t("Встроенное чтение"), kind: t("без нейросети") },
   claude_cli: { title: "Claude Code", kind: t("Подписка Claude"), login: t("Войти в Claude Code"),
     missing: t("На этом компьютере не найден Claude Code. Установите его (он ставится и вместе с приложением Claude) или выберите другое подключение.") },
   codex_cli: { title: "Codex", kind: t("Подписка ChatGPT"), login: t("Войти в Codex"),
@@ -3055,6 +3352,14 @@ const PROVIDER = {
   deepseek_api: { title: "DeepSeek API", kind: t("API-ключ DeepSeek") },
   gemini_api: { title: "Gemini API", kind: t("API-ключ Google") },
 };
+// why the built-in reading cannot work on this computer (the status of primesets/localread.py)
+function localWhy(p) {
+  if (p.reason === "no_language") return t("В Windows не установлено распознавание текста для языка игры. Добавьте этот язык в «Параметры → Время и язык → Язык и регион» либо выберите в настройках чтение через подключение ИИ.");
+  if (p.reason === "unsupported") return t("Встроенное чтение не понимает китайский клиент игры: в подписях нет пробелов между словами. Выберите в настройках чтение через подключение ИИ.");
+  if (p.reason === "no_pillow") return t("Для встроенного чтения нужна библиотека Pillow: выполните «pip install Pillow» или пользуйтесь готовым exe.");
+  if (p.reason === "no_ocr") return t("Встроенное чтение работает через распознавание текста Windows, а на этом компьютере его нет. Выберите в настройках чтение через подключение ИИ.");
+  return p.error || t("Встроенное чтение сейчас недоступно");
+}
 function providerLine(p, hooks) {
   // hooks -- what "sign in" and "check again" do in the dialog the line stands in
   const act = hooks || {
@@ -3063,6 +3368,18 @@ function providerLine(p, hooks) {
   };
   const meta = PROVIDER[p.id] || { title: p.id || "?", kind: "" };
   const settings = (label, primary) => h("button", { class: primary ? "btn primary" : "btn subtle", onclick: () => openSettingsDialog() }, label);
+  if (p.kind === "local") {
+    // the prime parts are read by the program itself (primesets/localread.py)
+    if (p.ready) {
+      return h("div", null, h("div", { class: "sub ok-line" }, icon("check"), h("span", null,
+        t("Читает сама программа, без нейросети: снимки никуда не отправляются. Плитки, в которых она не уверена, покажет на шаге проверки."),
+        " ", h("button", { class: "link-btn", onclick: () => openSettingsDialog() }, t("Изменить способ чтения")))),
+        h("div", { class: "sub" }, t("Встроенное чтение понимает только список «Инвентарь → Продать». Снимок Кузницы (отметки «Освоено») читает подключение ИИ — его можно выбрать в настройках.")));
+    }
+    return h("div", { class: "callout" }, icon("alert"), h("div", null, h("div", null, localWhy(p)),
+      h("div", { class: "actions" },
+        h("button", { class: "btn subtle", onclick: act.again }, icon("refresh"), t("Проверить снова")), settings(t("Открыть настройки"), true))));
+  }
   if (p.ready) {
     const model = p.model || t("по умолчанию");
     return h("div", null,
@@ -3236,6 +3553,31 @@ function jobProgress(job) {
       h("span", { class: "sub" }, t("Прочитано {0} из {1}, обычно несколько секунд на скриншот. Окно можно свернуть или закрыть: результат сохранится и будет ждать вас здесь.", job.done, job.total))));
 }
 
+// The field of a doubtful line of the review: a few letters of a name -> the parts of the catalogue that fit.
+function partPicker(r, fix) {
+  const input = h("input", { type: "search", placeholder: t("Начните вводить название части"), autocomplete: "off", spellcheck: "false",
+    value: R.pickText || "", "aria-label": t("Название части") });
+  const sug = h("div", { class: "suggest", hidden: true });
+  const close = () => { R.pick = null; R.pickText = ""; renderDialog(); };
+  async function suggest() {
+    R.pickText = input.value;
+    const q = fold(input.value.trim());
+    if (q.length < 2) { sug.hidden = true; return; }
+    if (!S.allParts) { try { S.allParts = (await api("/api/parts")).parts; } catch (e) { S.allParts = []; } }
+    const words = q.split(/\s+/);
+    const found = S.allParts.filter((part) => { const hay = fold(part.name + " " + part.en); return words.every((w) => hay.includes(w)); }).slice(0, 12);
+    sug.replaceChildren(...(found.length ? found.map((part) => h("button", {
+      onclick: () => { R.pick = null; R.pickText = ""; fix({ entry: r.entry, slug: part.slug }); },
+    }, h("span", null, part.name), h("small", null, part.set))) : [h("div", { class: "sub", style: "padding:10px" }, t("Такой прайм-части в каталоге нет"))]));
+    sug.hidden = false;
+  }
+  input.addEventListener("input", suggest);
+  input.addEventListener("focus", suggest);
+  input.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); } });
+  return h("div", { class: "add-box rev-pick" }, h("label", { class: "search" }, icon("search"), input), sug,
+    h("button", { class: "btn ghost icon-only", "aria-label": t("Отмена"), onclick: close }, icon("close")));
+}
+
 function reviewBlock(job) {
   const mode = R.mode || job.suggested;
   const rep = job.reports[mode];
@@ -3249,7 +3591,7 @@ function reviewBlock(job) {
   const partial = endsNotes(joins, R.state.files, true, mode);
   box.append(h("div", { class: "review-head" },
     h("b", null, tn("Прочитано: # разная часть, всего {0} шт.|Прочитано: # разные части, всего {0} шт.|Прочитано: # разных частей, всего {0} шт.", rep.distinct_parts, rep.total_parts)),
-    h("span", { class: "sub" }, t("за {0} с", job.seconds))));
+    h("span", { class: "sub" }, job.reader === "local" ? t("за {0} с · встроенное чтение", job.seconds) : t("за {0} с", job.seconds))));
   box.append(h("div", { class: "modes" },
     [["replace", t("Это весь мой список"), t("Частей, которых нет на скриншотах, в инвентаре не останется.")],
      ["merge", t("Только добавить и обновить"), t("Остальные части в инвентаре сохранятся как есть.")]].map(([value, title, text]) => {
@@ -3293,10 +3635,16 @@ function reviewBlock(job) {
   const line = (r, text, note, controls) => h("li", { class: "rev-line" }, tilePic(r),
     h("div", { class: "rev-text" }, h("div", null, text), note ? h("div", { class: "sub" }, note) : null,
       controls && controls.length ? h("div", { class: "rev-fix" }, controls) : null));
+  const offers = (r) => (r.suggestions || []).map((x) => h("button", { class: "btn subtle", title: t("Занести эту строку как «{0}»", x.item),
+    onclick: () => fix({ entry: r.entry, slug: x.slug }) }, t("Это {0}", x.item)));
+  // a tile the built-in reading was not sure of: the user sees its picture and can name any part of the catalogue
+  const another = (r) => (!r.unsure ? [] : R.pick === r.entry ? [partPicker(r, fix)]
+    : [h("button", { class: "btn subtle", title: t("Выбрать часть из каталога по названию"),
+        onclick: () => { R.pick = r.entry; R.pickText = ""; R.pickFocus = true; renderDialog(); } }, icon("search"), t("Другая часть…"))]);
   if (unmatched.length) box.append(h("div", { class: "review-sec" }, h("b", null, t("Не нашлось в каталоге: {0}", unmatched.length)),
+    unmatched.some((r) => r.unsure) ? h("div", { class: "sub" }, t("Строки с картинкой плитки программа не смогла прочитать уверенно. Если на плитке прайм-часть — назовите её, и строка попадёт в инвентарь; иначе оставьте как есть.")) : null,
     h("ul", { class: "rev-list" }, unmatched.map((r) => line(r, `${quoted(r.name)} ×${r.count}`, r.note || "",
-      r.entry == null ? [] : (r.suggestions || []).map((x) => h("button", { class: "btn subtle", title: t("Занести эту строку как «{0}»", x.item),
-        onclick: () => fix({ entry: r.entry, slug: x.slug }) }, t("Это {0}", x.item))))))));
+      r.entry == null ? [] : [...offers(r), ...another(r)])))));
   if (checks.length) box.append(h("div", { class: "review-sec" }, h("b", null, t("Стоит проверить: {0}", checks.length)),
     h("ul", { class: "rev-list" }, checks.map((r) => line(r, `${quoted(r.name)} → ${r.item || ""} ×${r.count}`, r.note || "",
       r.entry == null || r.kind !== "check" ? [] : [
@@ -3305,6 +3653,7 @@ function reviewBlock(job) {
             onchange: (e) => { const n = Math.round(Number(e.target.value)); if (n >= 1) fix({ entry: r.entry, count: n }); } })),
         h("button", { class: "btn subtle", title: t("Название и количество прочитаны верно: больше не спрашивать об этой строке"),
           onclick: () => fix({ entry: r.entry, slug: r.slug, count: r.count }) }, icon("check"), t("Верно")),
+        ...offers(r), ...another(r),
         h("button", { class: "btn subtle", title: t("Не заносить эту строку в инвентарь"), onclick: () => fix({ entry: r.entry, skip: true }) }, t("Не заносить"))])))));
   if (marks.length || job.dropped_negative_marks) {
     const by = (state) => marks.filter((m) => m.state === state);
@@ -3444,6 +3793,11 @@ function renderDialog() {
   const zoomed = lightbox(files);
   if (zoomed) dlg.append(zoomed);
   dlg.querySelector(".dlg-body").scrollTop = scroll;
+  if (R.pickFocus) {                    // the part picker of a review line has just been opened
+    R.pickFocus = false;
+    const pick = dlg.querySelector(".rev-pick input");
+    if (pick) pick.focus();
+  }
 }
 async function openUpdateDialog() {
   const dlg = $("#dlg-update");
@@ -3465,7 +3819,8 @@ const KEY_PAGES = {
   deepseek_api: "https://platform.deepseek.com/api_keys",
   gemini_api: "https://aistudio.google.com/apikey",
 };
-const REASON = { no_cli: t("программа не найдена"), login: t("нужен вход"), no_key: t("нужен ключ"), no_sdk: t("нет библиотеки"), error: t("ошибка") };
+const REASON = { no_cli: t("программа не найдена"), login: t("нужен вход"), no_key: t("нужен ключ"), no_sdk: t("нет библиотеки"), error: t("ошибка"),
+  no_ocr: t("нет распознавания Windows"), no_language: t("нет языка игры в Windows"), no_pillow: t("нет библиотеки"), unsupported: t("язык игры не поддерживается") };
 
 async function loadSettings(force) {
   try { SET.data = await api("/api/settings" + (force ? "?refresh=1" : "")); SET.error = ""; }
@@ -3625,6 +3980,33 @@ function providerCard(p) {
     state);
   return h("div", { class: "prov" + (chosen ? " chosen" : "") }, head, chosen ? h("div", { class: "prov-body" }, providerBody(p, meta)) : null);
 }
+// Who reads the prime parts: the program itself or the connection chosen below.
+function readerCard(kind) {
+  const d = SET.data, local = d.local || { ready: false, reason: "error" };
+  const chosen = d.parts_reader_now === kind;
+  const cur = d.providers.find((p) => p.id === d.provider);
+  let title, sub, state, body;
+  if (kind === "local") {
+    title = t("Встроенное чтение"); sub = t("без нейросети");
+    state = local.ready ? h("span", { class: "chip good" }, icon("check"), t("готово"))
+      : h("span", { class: "chip" + (chosen ? " warn" : " quiet") }, REASON[local.reason] || REASON.error);
+    body = local.ready ? [
+      h("div", { class: "sub ok-line" }, icon("check"), t("Снимки читаются на этом компьютере (распознавание текста Windows) и никуда не отправляются. Подключение ИИ для прайм-частей не нужно.")),
+      h("div", { class: "sub" }, t("Понимает только список «Инвентарь → Продать». Проверено на русском клиенте игры при 2560×1440: на других размерах экрана, языках и темах интерфейса больше плиток может уйти на шаг проверки. Экран Кузницы (отметки «Освоено») встроенное чтение не читает."))]
+      : [h("div", { class: "callout" }, icon("alert"), h("div", null, localWhy(local)))];
+  } else {
+    title = t("Подключение ИИ"); sub = t("нейросеть, выбранная ниже");
+    const meta = cur ? PROVIDER[cur.id] || { title: cur.id } : null;
+    state = cur && cur.ready ? h("span", { class: "chip good" }, icon("check"), meta.title)
+      : h("span", { class: "chip" + (chosen ? " warn" : " quiet") }, cur ? REASON[cur.reason] || REASON.error : REASON.error);
+    body = [h("div", { class: "sub" }, t("Прайм-части читает то же подключение, что и моды Разлома с реликвиями. Оно понимает и экран Кузницы, и непривычно выглядящие снимки; картинки при этом отправляются выбранному сервису."))];
+  }
+  const head = h("label", { class: "prov-head" },
+    h("input", { type: "radio", name: "parts-reader", checked: chosen, disabled: SET.busy, onchange: () => saveSettings({ parts_reader: kind }) }),
+    h("span", { class: "prov-title" }, h("b", null, title), h("span", { class: "sub" }, sub)),
+    state);
+  return h("div", { class: "prov" + (chosen ? " chosen" : "") }, head, chosen ? h("div", { class: "prov-body" }, body) : null);
+}
 function proxyRow() {
   const d = SET.data;
   const note = h("div", { class: "sub field-note" }, t("Нужен, только если сервис недоступен из вашей сети напрямую. Подходит HTTP-прокси вида http://логин:пароль@адрес:порт. Включается отдельно у каждого подключения."));
@@ -3674,8 +4056,11 @@ function renderSettings() {
             h("option", { value: "", selected: !d.game_language }, t("Как язык интерфейса")),
             d.languages.map((l) => h("option", { value: l.code, selected: l.code === d.game_language }, l.name))),
           h("div", { class: "sub field-note" }, t("Язык, на котором включена Warframe: на нём написаны названия на ваших скриншотах.")))),
-      h("section", { class: "set-sec" }, h("h3", null, t("Распознавание скриншотов")),
-        h("p", { class: "sub" }, t("Скриншоты читает нейросеть. Выберите, как к ней подключиться: по своей подписке или по своему API-ключу. Приложение работает только с вашим собственным аккаунтом и никому его не передаёт.")),
+      h("section", { class: "set-sec" }, h("h3", null, t("Чтение прайм-частей")),
+        h("p", { class: "sub" }, t("Список прайм-частей программа умеет читать сама — без нейросети и ничего никуда не отправляя. Если встроенное чтение вам не подходит, прайм-части может читать подключение ИИ.")),
+        readerCard("local"), readerCard("ai")),
+      h("section", { class: "set-sec" }, h("h3", null, t("Подключение ИИ")),
+        h("p", { class: "sub" }, t("Моды Разлома, реликвии и экран Кузницы читает нейросеть. Выберите, как к ней подключиться: по своей подписке или по своему API-ключу. Приложение работает только с вашим собственным аккаунтом и никому его не передаёт.")),
         h("div", { class: "prov-group" }, h("b", null, t("По подписке")),
           h("span", { class: "sub" }, t("Нужна программа на этом компьютере и вход в неё своим аккаунтом. Расходуются лимиты вашей подписки."))),
         subs.map(providerCard),
@@ -3684,7 +4069,7 @@ function renderSettings() {
         apis.map(providerCard),
         d.vault ? proxyRow() : null),
       h("section", { class: "set-sec" }, h("h3", null, t("Данные и приватность")),
-        h("p", { class: "sub" }, t("Скриншоты отправляются только выбранному сервису распознавания. Ключи и адрес прокси хранятся на этом компьютере, зашифрованные под вашей учётной записью Windows; на страницу и в журнал они не попадают.")),
+        h("p", { class: "sub" }, t("Встроенное чтение прайм-частей работает на этом компьютере и ничего не отправляет. Скриншоты, которые читает нейросеть, уходят только выбранному сервису распознавания. Ключи и адрес прокси хранятся на этом компьютере, зашифрованные под вашей учётной записью Windows; на страницу и в журнал они не попадают.")),
         field(t("Папка с данными"), h("span", { class: "path" }, d.data_dir),
           h("button", { class: "btn subtle", onclick: () => post("/api/open-folder", { which: "data" }).catch((e) => toast(e.message)) }, icon("folder"), t("Открыть"))),
         d.homepage ? h("label", { class: "check-line top" },
@@ -3770,7 +4155,14 @@ function renderWelcome() {
     title = t("Кто прочитает скриншоты");
     const cur = d ? d.providers.find((p) => p.id === d.provider) : null;
     const meta = cur ? PROVIDER[cur.id] || { title: cur.id } : null;
-    content = [
+    const own = Boolean(d && d.parts_reader_now === "local" && d.local && d.local.ready);     // the program reads the prime parts itself
+    content = own ? [
+      h("p", null, t("Прайм-части программа читает сама, без нейросети: снимки никуда не отправляются, настраивать ничего не нужно.")),
+      h("div", { class: "sub ok-line" }, icon("check"), h("span", null, t("Встроенное чтение прайм-частей готово."))),
+      h("p", null, t("Нейросеть нужна только для модов Разлома, реликвий и экрана Кузницы — по вашей подписке (Claude Code, Codex) или по вашему API-ключу (Claude, OpenAI, DeepSeek, Gemini). Подключить её можно сейчас или позже; аккаунт и ключ остаются на этом компьютере.")),
+      cur && cur.ready ? h("div", { class: "sub ok-line" }, icon("check"), h("span", null, t("Подключение готово: {0}.", meta.title))) : null,
+      h("div", { class: "actions" }, h("button", { class: "btn subtle", onclick: () => openSettingsDialog() }, icon("gear"), t("Настроить подключение")))]
+    : [
       h("p", null, t("Названия и количество со скриншотов читает нейросеть — по вашей подписке (Claude Code, Codex) или по вашему API-ключу (Claude, OpenAI, DeepSeek, Gemini). Подключение настраивается один раз; аккаунт и ключ остаются на этом компьютере.")),
       !d ? h("span", { class: "skeleton", style: "width:100%;height:40px" })
         : cur && cur.ready ? h("div", { class: "sub ok-line" }, icon("check"), h("span", null, t("Подключение готово: {0}.", meta.title)))
@@ -3846,7 +4238,7 @@ $("#dlg-settings").addEventListener("close", () => {
   if (SET.back === "scan") { SET.back = false; openScanDialog(SCAN.kind).then(() => refreshScan(true)); }
   else if (SET.back) { SET.back = false; openUpdateDialog(); }
 });
-for (const id of ["#dlg-history", "#dlg-listing", "#dlg-sellnow", "#dlg-goal", "#dlg-baro", "#dlg-sell"]) {
+for (const id of ["#dlg-history", "#dlg-listing", "#dlg-sellnow", "#dlg-goal", "#dlg-baro", "#dlg-sell", "#dlg-setgoal"]) {
   $(id).addEventListener("click", (e) => { if (e.target === e.currentTarget) e.currentTarget.close(); });
 }
 $("#dlg-baro").addEventListener("close", () => { if (BARO.queue.running) { BARO.queue.gen++; BARO.queue.running = false; } });

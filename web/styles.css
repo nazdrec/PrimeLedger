@@ -241,8 +241,9 @@ main { position: relative; z-index: 1; max-width: 1200px; margin: 0 auto; paddin
   display: grid; align-items: center; column-gap: 16px;
   grid-template-columns: minmax(250px, 1.55fr) minmax(120px, 0.8fr) minmax(110px, 0.7fr) minmax(250px, 1.35fr) 20px;
 }
+/* name | collected and what is missing | vault | to buy | the sets give | what the purchase brings */
 .partial .cols, .partial .row-head {
-  grid-template-columns: minmax(250px, 1.45fr) minmax(130px, 0.75fr) minmax(220px, 1.5fr) minmax(100px, 0.6fr) minmax(110px, 0.65fr) 20px;
+  grid-template-columns: minmax(230px, 1.5fr) minmax(170px, 1.1fr) minmax(84px, 0.45fr) minmax(92px, 0.5fr) minmax(104px, 0.55fr) minmax(100px, 0.55fr) 20px;
 }
 .ducats .cols, .ducats .row-head {
   grid-template-columns: minmax(240px, 1.5fr) minmax(90px, 0.5fr) minmax(130px, 0.7fr) minmax(210px, 1.15fr) 20px;
@@ -681,6 +682,10 @@ a.btn { text-decoration: none; }
 .rev-fix { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 4px; }
 .rev-count { display: inline-flex; align-items: center; gap: 6px; }
 .rev-count .sub { margin: 0; }
+/* the part picker of a doubtful line: the search field with its list of names, and "cancel" */
+.rev-pick { display: flex; align-items: center; gap: 6px; flex: 1 1 100%; max-width: 520px; }
+.rev-pick .search { flex: 1; min-width: 0; }
+.rev-pick .suggest { right: 46px; }
 .tile-pic { all: unset; cursor: zoom-in; flex: none; width: 96px; height: 96px; border-radius: 10px; overflow: hidden; border: 1px solid var(--border); background: var(--surface-3); }
 .tile-pic img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .tile-pic:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -762,4 +767,68 @@ a.btn { text-decoration: none; }
   .relics .row-head { grid-template-columns: minmax(0, 1fr) auto 20px; row-gap: 10px; }
   .relics .row-head > .c-vault, .relics .row-head > .c-rare, .relics .row-head > .c-open { grid-column: 1 / -1; }
   .relics .row-head > .c-gain { grid-row: 1; grid-column: 2; }
+}
+
+/* ------------------------------------------------------------------ goals on the "almost complete" tab */
+.c-progress { display: grid; gap: 7px; min-width: 0; }
+.partial .price { font-size: 16px; }
+.c-buy.old, .c-get.old, .c-gain.old { opacity: .6; }            /* prices the market named a while ago */
+.price.plus, b.plus, .val.plus { color: var(--good-text); }
+.price.minus, b.minus, .val.minus { color: var(--bad-text); }
+.chip.goal { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.chip.goal .ico svg { width: 12px; height: 12px; }
+.goal-note { color: var(--muted); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.group-label {
+  display: flex; align-items: center; gap: 8px; padding: 8px 18px; font-size: 12.5px; font-weight: 650;
+  color: var(--text-2); background: var(--surface-2); border-bottom: 1px solid var(--border);
+}
+.group-label .ico { color: var(--accent); }
+.row + .group-label { border-top: 1px solid var(--border); }
+.goal-line {
+  display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; margin-bottom: 12px; border-radius: 12px;
+  background: var(--accent-soft); font-size: 13.5px;
+}
+.goal-line .ico { color: var(--accent); margin-top: 2px; }
+.grow { flex: 1; min-width: 0; }
+/* what the Foundry takes beyond the set the market trades */
+.foundry { margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--border-strong); }
+.foundry > .sub { margin-top: 8px; }
+/* the dialog a goal is written down in */
+#dlg-setgoal { width: min(560px, calc(100vw - 32px)); }
+.text-input {
+  width: 100%; height: 38px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--border-strong);
+  background: var(--surface); color: var(--text); font: inherit;
+}
+.text-input:focus { outline: 2px solid var(--accent); outline-offset: 1px; border-color: transparent; }
+.goal-pick { display: grid; gap: 2px; max-height: 340px; overflow: auto; margin: 0 -8px; }
+.goal-option { all: unset; box-sizing: border-box; cursor: pointer; display: flex; align-items: center; gap: 12px; padding: 6px 8px; border-radius: 12px; }
+.goal-option:hover, .goal-option:focus-visible { background: var(--surface-2); }
+.goal-option .sub { margin: 0; white-space: nowrap; }
+.goal-set { display: flex; align-items: center; gap: 12px; }
+.goal-set .item-title { font-weight: 650; font-size: 16px; }
+.goal-want {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px;
+  border-radius: 14px; background: var(--surface-2);
+}
+.goal-want .stepper { gap: 6px; }
+.goal-want .step { width: 34px; height: 34px; border-radius: 10px; background: var(--surface); border: 1px solid var(--border); }
+.goal-want .step[disabled] { opacity: .4; cursor: default; }
+.goal-want .qty { font-size: 20px; min-width: 44px; }
+.goal-parts.waiting .have { opacity: .6; }
+.goal-sum { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.goal-sum > div { padding: 10px 12px; border-radius: 14px; border: 1px solid var(--border); background: var(--surface); min-width: 0; }
+.goal-sum .lbl { font-size: 12.5px; color: var(--muted); }
+.goal-sum .val { font: 650 20px/1.3 var(--font-display); letter-spacing: -0.01em; min-height: 26px; }
+.dlg-foot { display: flex; align-items: center; gap: 10px; }
+@media (max-width: 980px) {
+  .partial .row-head { grid-template-columns: repeat(3, minmax(0, 1fr)) 20px; row-gap: 10px; }
+  .partial .row-head > .item { grid-column: 1 / 4; }
+  .partial .row-head > .chev { grid-row: 1; grid-column: 4; }
+  .partial .row-head > .c-progress { grid-column: 1 / -1; }
+  .partial .row-head > .c-vault { display: none; }
+  .partial .row-head > .c-buy { grid-column: 1; }
+  .partial .row-head > .c-get { grid-column: 2; }
+  .partial .row-head > .c-gain { grid-column: 3; }
+  .partial .row-head > [data-label]::before { content: attr(data-label); display: block; font-size: 12px; color: var(--muted); margin-bottom: 2px; }
+  .goal-sum { grid-template-columns: 1fr; }
 }

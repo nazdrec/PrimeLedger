@@ -10,8 +10,12 @@ from .i18n import tr
 
 
 # --------------------------------------------------------------------------- sets
-def set_progress(st: Dict[str, Any], items: Dict[str, int]) -> Dict[str, Any]:
-    """How many full copies of the set the inventory holds, and what is missing for one more."""
+def set_progress(st: Dict[str, Any], items: Dict[str, int], target: Optional[int] = None) -> Dict[str, Any]:
+    """How many full copies of the set the inventory holds, and what is missing for one more.
+
+    target -- the number of full copies the user wants (a goal): what is missing is then counted up
+    to that many.  A target the inventory has already reached counts as "one more", as without it.
+    """
     parts = []
     complete: Optional[int] = None
     owned_kinds = 0
@@ -24,10 +28,11 @@ def set_progress(st: Dict[str, Any], items: Dict[str, int]) -> Dict[str, Any]:
             owned_kinds += 1
         parts.append({"slug": p["slug"], "owned": owned, "quantity": need})
     complete = complete or 0
+    aim = target if target and target > complete else complete + 1
     missing = []
     spare = []
     for p in parts:
-        lack = p["quantity"] * (complete + 1) - p["owned"]
+        lack = p["quantity"] * aim - p["owned"]
         p["missing_for_next"] = max(0, lack)
         p["spare"] = p["owned"] - p["quantity"] * complete
         if lack > 0:
@@ -36,12 +41,40 @@ def set_progress(st: Dict[str, Any], items: Dict[str, int]) -> Dict[str, Any]:
             spare.append({"slug": p["slug"], "count": p["spare"]})
     return {
         "complete": complete,
+        "target": aim,
         "owned_kinds": owned_kinds,
         "total_kinds": len(parts),
         "parts": parts,
         "missing": missing,
         "spare": spare,
     }
+
+
+DUAL_PREFIX = "ak"       # Akbronco, Aklex, Akmagnus, Akvasto: two of the weapon named after the prefix
+DUAL_COUNT = 2
+
+
+def built_from(catalog: Dict[str, Any]) -> Dict[str, List[Dict[str, Any]]]:
+    """Sets the Foundry builds from other built weapons: {set: [{"set": the weapon it takes, "count"}]}.
+
+    warframe.market calls "Akmagnus Prime Set" a blueprint and a link, and that is what is traded.
+    The game builds the weapon from that link and two built Magnus Prime -- a set of their own, which
+    the market's set does not hold.  Such a set is told by its shape: nothing but a blueprint and a
+    link, and a name that is "Ak" + the name of another set.  Checked against the recipes of the
+    game's own public export on 2026-12-06: Akbronco, Aklex, Akmagnus and Akvasto Prime, each built
+    from two of its base weapon, and no other Prime weapon is built from weapons.
+    """
+    by_title = {str(st.get("title_en") or "").lower(): slug for slug, st in catalog["sets"].items()}
+    out: Dict[str, List[Dict[str, Any]]] = {}
+    for slug, st in catalog["sets"].items():
+        title = str(st.get("title_en") or "").lower()
+        names = sorted(str(p.get("en") or "").lower() for p in st["parts"])
+        if not title.startswith(DUAL_PREFIX) or names != [f"{title} blueprint", f"{title} link"]:
+            continue
+        base = by_title.get(title[len(DUAL_PREFIX):])
+        if base and base != slug:
+            out[slug] = [{"set": base, "count": DUAL_COUNT}]
+    return out
 
 
 def split_inventory(catalog: Dict[str, Any], items: Dict[str, int]) -> Dict[str, List[dict]]:
@@ -90,6 +123,38 @@ def offers_from_orders(top: Dict[str, Any]) -> List[Dict[str, Any]]:
                     "reputation": o.get("reputation")})
     out.sort(key=lambda r: (r["platinum"], -r["quantity"], r["user"].lower()))
     return out
+
+
+def buy_cost(top: Dict[str, Any], units: int) -> Dict[str, Any]:
+    """What `units` of an item cost when they are bought from the cheapest sellers who are in the game.
+
+    The market shows a handful of the cheapest offers, each with how many the seller has: the units
+    are taken from them in the order of the price, so three of a part cost what the three cheapest
+    of them cost, not three times the lowest price.  When the offers shown do not hold that many,
+    the rest is counted at the dearest of the prices seen and the answer says it is not exact.
+    Nobody in the game sells it: the price of a seller who is online on the site, not exact either.
+
+    Returns {"total", "exact", "price"}: total is None when nobody sells the item at all; price is
+    the lowest price of one.
+    """
+    units = max(0, int(units))
+    lowest = price_from_orders(top)["value"]
+    if not units:
+        return {"total": 0, "exact": True, "price": lowest}
+    offers = offers_from_orders(top)
+    if not offers:
+        return {"total": lowest * units if lowest is not None else None, "exact": False, "price": lowest}
+    total, left = 0.0, units
+    for offer in offers:
+        take = min(left, offer["quantity"])
+        total += take * offer["platinum"]
+        left -= take
+        if not left:
+            break
+    exact = not left
+    if left:
+        total += left * offers[-1]["platinum"]
+    return {"total": int(total) if float(total).is_integer() else total, "exact": exact, "price": lowest}
 
 
 def plan_ducats(offers: List[Dict[str, Any]], target: int, max_copies: int = 20) -> Dict[str, Any]:

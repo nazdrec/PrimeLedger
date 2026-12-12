@@ -3,15 +3,20 @@
 *[Русская версия](README.ru.md)*
 
 A small Windows app that turns screenshots of your Prime parts into a list of the sets you can
-sell, with live prices from warframe.market.
+sell, with live prices from warframe.market. It reads the Prime parts itself, on your computer:
+no AI account is needed for that.
 
 ![PrimeLedger: complete Prime sets with prices, vault status and the 90-day trend](docs/screenshot-sets.png)
 
 - **Complete sets** — price on warframe.market, whether the set is vaulted, the 90-day price trend,
   and a warning when you have not mastered the item yet.
-- **Almost complete** — which parts are missing, what they cost and who sells them: the three
-  cheapest sellers of each part who are in the game right now, with a ready message for every one.
+- **Almost complete** — which parts are missing and, right in the list, what they cost, what the
+  finished set sells for and what the purchase brings. Open a set to see who sells the parts: the
+  three cheapest sellers of each who are in the game right now, with a ready message for every one.
   Bought the part? One button puts it into your inventory.
+- **Goals** — write down "I want four complete sets of this": the app counts from your inventory
+  what to buy for that many, what it costs and what the sets will sell for, and keeps the goal at
+  the top of the list until it is reached.
 - **Ducats** — which sets give the most ducats per platinum, and a purchase calculator that picks
   the cheapest sets from sellers who are in the game right now and writes the message for each of them.
   And the other way round, "What to trade in to Baro": which of your spare parts are better
@@ -53,13 +58,22 @@ data (the warframe.market API and the official Digital Extremes drop tables).
 Your data (inventory, settings, cache) lives in `%LOCALAPPDATA%\PrimeLedger`. To keep it next to the
 exe instead (a portable copy), create a folder named `data` beside `PrimeLedger.exe` before the first start.
 
-## Connect the AI that reads your screenshots
+## Who reads your screenshots
 
-Screenshots are read by an AI model, and you choose how to reach it: **Settings** (the sliders
-button at the top) → *Screenshot recognition*. Every person connects **their own** account — nothing is shared
-and nothing is built into the app.
+**Prime parts — the app itself.** The list of Prime parts (*Inventory → Sell*) is read by plain
+code and the text recognition that is a part of Windows: no AI model, no account, and the
+screenshots do not leave your computer. What it is not sure about — a caption or a number in the
+corner — it does not guess: the tile goes to the review step together with its picture, and you
+confirm it or put it right. The built-in reading needs Windows text recognition for the language
+your game runs in (a Windows in that language has it; otherwise add the language in *Windows
+Settings → Time & language → Language & region*). It does not read the Chinese client.
 
-![PrimeLedger settings: language and the connection that reads screenshots](docs/screenshot-settings.png)
+**Riven Mods, Relics and the Foundry screen — an AI model.** You choose how to reach it:
+**Settings** (the sliders button at the top) → *AI connection*. Every person connects **their own**
+account — nothing is shared and nothing is built into the app. The same connection can read the
+Prime parts too, if you prefer: *Settings → Reading Prime parts*.
+
+![PrimeLedger settings: language, who reads the Prime parts and the AI connection](docs/screenshot-settings.png)
 
 | Connection | What you need | Cost |
 |---|---|---|
@@ -80,12 +94,17 @@ and nothing is built into the app.
 - *Check connection* asks the service for its list of models: free of charge, and it tells you
   whether the key works.
 
-**What has been tested.** Reading through Claude Code was checked on real screenshots (Russian
-client, 2560×1440: 51 screenshots, every part matched; the Riven Mod and relic screens — one
+**What has been tested.** The built-in reading was made and measured on real screenshots of one
+account (Russian client, 2560×1440): 240 screenshots, 4,405 tiles. Every name and every number
+came out the same as what had been entered from those screenshots before — except four tiles, and
+on those it was the earlier AI reading that had been wrong — and not one tile had to be asked
+about. Other screen sizes, interface themes and game languages have not been tried on real
+screenshots: there more tiles may go to the review step, and if they are too many, let the AI
+connection read the Prime parts. Reading through Claude Code was checked on real screenshots too
+(the same client: 51 screenshots, every part matched; the Riven Mod and relic screens — one
 screenshot of each). The other five connections are covered by
 automated tests against the documented request and answer formats, but have not been run against
-real accounts yet, and game clients in languages other than Russian have not been tried on real
-screenshots either. If something reads wrong, please [open an issue](https://github.com/nazdrec/PrimeLedger/issues) with the screenshot.
+real accounts yet. If something reads wrong, please [open an issue](https://github.com/nazdrec/PrimeLedger/issues) with the screenshot.
 
 ## Update your inventory
 
@@ -93,7 +112,7 @@ screenshots either. If something reads wrong, please [open an issue](https://git
    and press **F6** on every screen of the list. Scroll three rows at a time: the cut-off bottom
    row must become the top row. Keep the cursor to the right of the list. The game saves the
    screenshots to `Pictures\Warframe` by itself. The Foundry (search "prime") needs to be shot
-   only once — it is used just for the "Mastered" marks.
+   only once — it is used just for the "Mastered" marks, and it is read by the AI connection.
 2. In the app open **Update inventory** and press **Add**: it finds the new game screenshots.
    You can also paste a screenshot with **Ctrl+V** anywhere in the window, drag files in, or pick them.
 3. The app compares neighbouring screenshots at once. If you scrolled more than three rows it shows
@@ -102,8 +121,8 @@ screenshots either. If something reads wrong, please [open an issue](https://git
    warns when the list was not shot from its start or to its end.
 4. Press **Recognize**. Check what was found and press *Add to Inventory*. In the "This is my whole
    list" mode you see which parts would disappear before anything is written. A line the app is
-   not sure about is shown with the tile it was read from: the number and the name can be put
-   right on the spot.
+   not sure about is shown with the tile it was read from: the number can be put right on the
+   spot, and the part picked from the catalog.
 
 **Screenshots with hints.** In the same dialog press *Turn hints on* and switch to the game. After
 every F6 the app picks the screenshot up by itself and checks that it continues the previous one:
@@ -115,7 +134,7 @@ For Riven Mods, open the list of mods in the game so that the Riven Mods are on 
 F6 (every screen of the list, if they do not fit on one). For relics, go where you shoot the Prime
 parts — *Inventory → Sell* — choose the *Relics* category and press F6 on every screen of the list,
 scrolling three rows at a time; a tile that is on two screenshots is counted once. The screenshots
-wait in folders of their own and are read by the same connection as the inventory.
+wait in folders of their own and are read by the AI connection.
 
 ![PrimeLedger: Void Relics ranked by what refining them to Radiant adds to one opening](docs/screenshot-relics.png)
 
@@ -139,6 +158,9 @@ A sold set is easiest to take off the list with the *Sold…* button in its row.
   The app does not capture the screen, presses no keys and has no contact with the game.
 - The app cannot see a trade: the journal of sales is what you marked yourself with the "Sold"
   button, and a purchase is what you marked with "Bought".
+- The built-in reading of Prime parts works on your computer, with the text recognition of
+  Windows: those screenshots are sent nowhere. A screenshot read by an AI model goes only to the
+  service you connected yourself.
 - When Claude Code or Codex reads a screenshot it runs in a restricted mode: it can only look at
   the pictures in a temporary folder, cannot run commands and cannot reach other files.
 - On start the app asks the project's page on GitHub once whether a newer version is out (this
@@ -157,6 +179,15 @@ This project is not affiliated with Digital Extremes or warframe.market.
   against the last 14; a change under 10 % counts as stable.
 - **Vaulted** — "yes" when no relic with the set's parts drops in missions now (official drop tables).
 - **Complete set** — by the set's composition on warframe.market: a part needed twice is counted twice.
+  Akbronco, Aklex, Akmagnus and Akvasto Prime are a special case: the market's set is only the
+  Blueprint and the Link, while the Foundry also takes two built pistols (Bronco, Lex, Magnus or
+  Vasto Prime — a set of their own). The app counts and prices such a set the way it is traded and
+  shows next to it what building the weapon takes on top.
+- **To buy** (Almost complete) — what the missing parts cost from the cheapest sellers who are in the
+  game: three of one part are the three cheapest offers, not three times the lowest price. **Sets
+  bring** — the lowest price of the finished set times the number of sets; **Purchase profit** — what
+  the new sets bring less what is spent. The list shows the prices the market named last (old ones
+  are dimmed); sets with a goal are asked about anew by themselves, the rest with one button.
 - **Ducats per platinum** — the ducats of all parts of a set divided by the price of its cheapest in-game seller.
 - **Mastery** — only from your screenshots or your own marks: Digital Extremes has no public account data.
 - **Bottom of the market** (Riven Mods) — the lowest buyout price among the Riven Mods for the same

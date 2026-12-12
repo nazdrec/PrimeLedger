@@ -224,12 +224,31 @@ def add_review(notes: List[Dict[str, Any]], replace: bool = False) -> Dict[str, 
         return save(inv, backup=False)
 
 
+def _doubt_marks(code: Any) -> set:
+    """What the built-in reading was not sure of on a tile: {"caption"}, {"count"}, both or nothing."""
+    return {mark for mark in code.split("+") if mark in ("caption", "count")} if isinstance(code, str) else set()
+
+
+def _doubt_text(marks: set) -> str:
+    """Why the built-in reading asks the user to look at a tile (see localread.read_shot)."""
+    notes = []
+    if "caption" in marks:
+        notes.append(tr("подпись прочитана неуверенно — сверьте с плиткой"))
+    if "count" in marks:
+        notes.append(tr("число в углу прочитано неуверенно — проверьте количество"))
+    return "; ".join(notes)
+
+
 def import_entries(entries: Iterable[Dict[str, Any]], catalog: Dict[str, Any], mode: str = "replace",
                    source: str = "screenshots", note: str = "", dry_run: bool = False,
                    extra_review: Optional[List[Dict[str, Any]]] = None, force: bool = False) -> Dict[str, Any]:
     """Match recognised names to catalog parts and store the result.
 
     entries: [{"name": str, "count": int, "blueprint": bool|None, "count_known": bool, "shot": str}]
+             guess (a slug): the built-in reading has already named the part by its own, stricter rules --
+             the name is then only what the screen showed;
+             doubt ("caption", "count", "caption+count"): the built-in reading did not read the tile
+             cleanly -- the entry is listed for a second look whatever it was matched to.
              count_known=False means "at least one": the screen showed the item without a number
              (a blueprint card in the foundry), so an already known larger count is kept.
              count_hidden=True (with count_known=False): the place of the number was cut off; if no
@@ -269,14 +288,33 @@ def import_entries(entries: Iterable[Dict[str, Any]], catalog: Dict[str, Any], m
         bp = bp if isinstance(bp, bool) else None
         shot = str(raw.get("shot") or "")
         told = raw.get("slug")          # the user named the part in the review: no guessing needed
-        m = Match("exact", slug=told, score=1.0) if isinstance(told, str) and told in part_names else matcher.match(name, bp)
+        guess = raw.get("guess")        # the built-in reading named it (see localread.py)
+        unsure = _doubt_marks(raw.get("doubt"))     # ...and was not sure of what it read
+        doubt = _doubt_text(unsure)
+        if isinstance(told, str) and told in part_names:
+            m = Match("exact", slug=told, score=1.0)
+        elif isinstance(guess, str) and guess in part_names:
+            m = matcher.judge(guess, bp)
+        else:
+            m = matcher.match(name, bp)
+        if doubt:
+            m.note = doubt + ("; " + m.note if m.note and m.ok else "")
         row = {"name": name, "count": count, "shot": shot, "status": m.status, "note": m.note, "count_known": known,
                "entry": index}
         pos = raw.get("pos")            # the tile of the screenshot the line was read from: [row, column]
         if isinstance(pos, (list, tuple)) and len(pos) == 2 and all(isinstance(v, int) for v in pos):
             row["pos"] = [pos[0], pos[1]]
         where = {"shot": shot, "entry": index, "pos": row.get("pos")}
-        if m.ok and count > 0:
+        if "caption" in unsure and not m.ok:
+            # A caption that was not read cleanly must not pass unseen, whatever it looks like: "a built part"
+            # and "not a prime part" are verdicts for captions that were read, not for these.
+            options = [m.slug] if m.slug in part_names else []
+            options += [s for s in m.suggestions if s not in options]
+            row["status"] = "unmatched"
+            review.append({"kind": "unmatched", "name": name, "count": count, "note": doubt, "unsure": True,
+                           "suggestions": [{"slug": s, "item": part_names[s]} for s in options[:3]], **where})
+            skipped.append(row)
+        elif m.ok and count > 0:
             row.update({"slug": m.slug, "item": part_names[m.slug]})
             matched.append(row)
             if known:
@@ -287,8 +325,16 @@ def import_entries(entries: Iterable[Dict[str, Any]], catalog: Dict[str, Any], m
                 if raw.get("count_hidden") is True:
                     hidden.setdefault(m.slug, row)
             if m.note:                 # a confident match carries no note and needs no second look
-                review.append({"kind": "check", "name": name, "count": count, "slug": m.slug,
-                               "item": part_names[m.slug], "note": m.note, **where})
+                line = {"kind": "check", "name": name, "count": count, "slug": m.slug,
+                        "item": part_names[m.slug], "note": m.note, **where}
+                if unsure:
+                    line["unsure"] = True
+                if "caption" in unsure:
+                    # the caption itself is in question: offer what else it may be
+                    others = [s for s in matcher.match(name, bp).suggestions if s != m.slug][:3]
+                    if others:
+                        line["suggestions"] = [{"slug": s, "item": part_names[s]} for s in others]
+                review.append(line)
         elif m.status == "unmatched" and normalize(name) in ignored:
             row["status"] = "ignored"
             skipped.append(row)
@@ -305,6 +351,9 @@ def import_entries(entries: Iterable[Dict[str, Any]], catalog: Dict[str, Any], m
     unique, keys = [], set()
     for note_row in review:
         key = (note_row["kind"], note_row["name"].strip().lower(), note_row.get("count"), note_row.get("slug"))
+        if note_row.get("unsure"):
+            # ...but two tiles the built-in reading could not read are two questions, even if both came out as «?»
+            key += (note_row.get("shot"), tuple(note_row.get("pos") or ()))
         if key not in keys:
             keys.add(key)
             unique.append(note_row)

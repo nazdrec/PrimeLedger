@@ -20,8 +20,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional
 
 from . import (APP_NAME, HOMEPAGE, __version__, analysis, catalog as catalog_mod, config, continuity, demo, droptables,
-               history, i18n, inventory, live, mastery, providers, recognize, relics, rivens, sales, scans, settings, shots,
-               updates, vault)
+               goals, history, i18n, inventory, live, localread, mastery, providers, recognize, relics, rivens, sales,
+               scans, settings, shots, updates, vault)
 from .cache import DiskCache
 from .i18n import N_, tr
 from .wfm import FetchError, WfmClient, valid_slug
@@ -237,7 +237,10 @@ class AppState:
         snap = job.snapshot() if job else None
         # after the reading the job knows better: it has been told which screenshots are the inventory
         joins = snap["joins"] if snap and snap.get("joins") else self.joins_state()
-        return {"provider": providers.current().status(force=refresh), "job": snap,
+        # who reads the prime parts: the built-in reading or the connection (the page draws either the same way)
+        reader = localread.chosen()
+        who = localread.status(force=refresh) if reader == localread.ID else providers.current().status(force=refresh)
+        return {"provider": who, "reader": reader, "job": snap,
                 "files": list_screenshots(), "joins": joins, "live": self.live.state(),
                 "game": {"dir": game["dir"], "exists": game["exists"], "new": len(game["files"])}}
 
@@ -398,7 +401,10 @@ def _mastery_payload(st: Dict[str, Any], marks: Dict[str, Any]) -> Dict[str, Any
             "warn": state == "none"}
 
 
-def _set_payload(cat: Dict[str, Any], row: Dict[str, Any], marks: Dict[str, Any]) -> Dict[str, Any]:
+def _set_payload(cat: Dict[str, Any], row: Dict[str, Any], marks: Dict[str, Any],
+                 goal: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """A set as the page shows it.  row -- analysis.set_progress of it (with the goal's target, when
+    the row is about a goal); goal -- what the user wrote down for the set, if anything."""
     st = cat["sets"][row["slug"]]
     progress = {p["slug"]: p for p in row["parts"]}
     parts = []
@@ -428,6 +434,8 @@ def _set_payload(cat: Dict[str, Any], row: Dict[str, Any], marks: Dict[str, Any]
         "category": st["category"],
         "ducats": st.get("ducats"),
         "complete": row["complete"],
+        "target": row["target"],
+        "goal": {"target": goal["target"], "note": goal.get("note") or ""} if goal else None,
         "owned_kinds": row["owned_kinds"],
         "total_kinds": row["total_kinds"],
         "missing_count": sum(m["count"] for m in row["missing"]),
@@ -436,7 +444,80 @@ def _set_payload(cat: Dict[str, Any], row: Dict[str, Any], marks: Dict[str, Any]
         "mastery": _mastery_payload(st, marks),
         "vault": _vault_payload(st),
         "market_url": market_url(st["slug"]),
+        "built_from": [],
+        "used_in": [],
     }
+
+
+def foundry_links(cat: Dict[str, Any], items: Dict[str, int]) -> Dict[str, Dict[str, Any]]:
+    """What the Foundry needs beyond the set the market trades, for the sets that have such a thing.
+
+    {set: {"built_from": [...], "used_in": [...]}}.  built_from -- the built weapons the recipe takes
+    on top of the set's own parts (Akmagnus Prime: two Magnus Prime), each with how many of them the
+    user's parts make (`ready`: full sets of that weapon in the inventory); used_in -- the other way
+    round, for the weapon that goes into another.  The app cannot see the arsenal, so a weapon that
+    is already built is not counted: only what the parts in the inventory are enough for.
+    """
+    out: Dict[str, Dict[str, Any]] = {}
+    for slug, needs in analysis.built_from(cat).items():
+        st = cat["sets"][slug]
+        for need in needs:
+            base = cat["sets"][need["set"]]
+            ready = analysis.set_progress(base, items)["complete"]
+            out.setdefault(slug, {"built_from": [], "used_in": []})["built_from"].append({
+                "slug": base["slug"], "title": base["title"], "title_en": base["title_en"], "thumb": base["thumb"],
+                "count": need["count"], "ready": ready})
+            out.setdefault(base["slug"], {"built_from": [], "used_in": []})["used_in"].append({
+                "slug": st["slug"], "title": st["title"], "count": need["count"]})
+    return out
+
+
+def purchase_plan(state: AppState, st: Dict[str, Any], row: Dict[str, Any]) -> Dict[str, Any]:
+    """What the missing parts of a set cost and what the finished sets sell for -- by what the market
+    said last, however long ago: no request is made here.
+
+    row -- analysis.set_progress of the set (up to the goal's target, when there is a goal).
+    buy       what the missing parts cost, bought from the cheapest sellers in the game (analysis.buy_cost);
+              None while a part has no remembered price (asked < kinds: the market was never asked
+              about some of them; otherwise nobody sells one of them);
+    exact     every piece is covered by an offer that was seen (otherwise the sum is an estimate);
+    set_price the lowest price of the finished set; sets_value -- all `target` copies at that price;
+    new_value -- only the copies the purchase adds; profit -- new_value less what is spent.
+    """
+    target, new = row["target"], row["target"] - row["complete"]
+    plan: Dict[str, Any] = {"target": target, "new": new, "units": sum(m["count"] for m in row["missing"]),
+                            "kinds": len(row["missing"]), "asked": 0, "priced": 0, "buy": 0, "exact": True,
+                            "oldest_at": None,
+                            "set_price": None, "set_basis": None, "set_at": None,
+                            "sets_value": None, "new_value": None, "profit": None, "ttl_orders": config.TTL_TOP_ORDERS}
+    seen: List[float] = []
+    for m in row["missing"]:
+        hit = state.wfm.top_orders_cached(m["slug"])
+        if not hit:
+            plan["buy"] = None               # never asked about
+            continue
+        plan["asked"] += 1
+        seen.append(hit[1])
+        cost = analysis.buy_cost(hit[0], m["count"])
+        if cost["total"] is None:
+            plan["buy"] = None               # asked, and nobody sells it
+            continue
+        plan["priced"] += 1
+        plan["exact"] = plan["exact"] and cost["exact"]
+        if plan["buy"] is not None:
+            plan["buy"] += cost["total"]
+    hit = state.wfm.top_orders_cached(st["slug"])
+    if hit:
+        price = analysis.price_from_orders(hit[0])
+        plan.update(set_price=price["value"], set_basis=price["basis"], set_at=hit[1])
+        seen.append(hit[1])
+        if price["value"] is not None:
+            plan["sets_value"] = price["value"] * target
+            plan["new_value"] = price["value"] * new
+            if plan["buy"] is not None:
+                plan["profit"] = plan["new_value"] - plan["buy"]
+    plan["oldest_at"] = min(seen, default=None)
+    return plan
 
 
 def _vault_payload(st: Dict[str, Any]) -> Dict[str, Any]:
@@ -600,6 +681,7 @@ def collection(state: AppState) -> Dict[str, Any]:
     if cat:
         have = inventory.load()["items"]
         marks = mastery.load()
+        foundry = foundry_links(cat, have)
         for st in cat["sets"].values():
             prog = analysis.set_progress(st, have)
             out.append({"slug": st["slug"], "title": st["title"], "title_en": st["title_en"], "thumb": st["thumb"],
@@ -607,7 +689,9 @@ def collection(state: AppState) -> Dict[str, Any]:
                         "have": sum(min(p["owned"], p["quantity"]) for p in prog["parts"]),
                         "need": sum(p["quantity"] for p in prog["parts"]),
                         "mastery": _mastery_payload(st, marks), "vault": _vault_payload(st),
-                        "market_url": market_url(st["slug"])})
+                        "market_url": market_url(st["slug"]),
+                        # "the set is complete" is not yet "the weapon can be built" for these
+                        "built_from": foundry.get(st["slug"], {}).get("built_from", [])})
         out.sort(key=lambda r: r["title"].lower())
     return {"sets": out}
 
@@ -677,12 +761,38 @@ def overview(state: AppState) -> Dict[str, Any]:
         "demo": demo.on(),
         "welcomed": settings.welcomed(),
         "extras": {"rivens": len(rivens.load()["items"]), "relics": len(relics.load()["items"])},
+        "goal_sets": [],
+        "goals_reached": [],
     }
     if cat:
         marks = mastery.load()
+        # a goal the inventory has reached has done its job: it is taken off, and the page is told once
+        data["goals_reached"] = goals.settle(cat, inv["items"])
+        wanted = {slug: g for slug, g in goals.load()["goals"].items() if slug in cat["sets"]}
         split = analysis.split_inventory(cat, inv["items"])
-        data["complete"] = [_set_payload(cat, r, marks) for r in split["complete"]]
-        data["partial"] = [_set_payload(cat, r, marks) for r in split["partial"]]
+        foundry = foundry_links(cat, inv["items"])
+        data["complete"] = [_set_payload(cat, r, marks, wanted.get(r["slug"])) for r in split["complete"]]
+        # "almost complete": what the next copy lacks -- or, with a goal, what all the wanted copies lack;
+        # every row comes with what that costs and what the sets sell for, as the market said last
+        for r in split["partial"]:
+            goal = wanted.get(r["slug"])
+            if goal:
+                r = {"slug": r["slug"], **analysis.set_progress(cat["sets"][r["slug"]], inv["items"], goal["target"])}
+            row = _set_payload(cat, r, marks, goal)
+            row["plan"] = purchase_plan(state, cat["sets"][r["slug"]], r)
+            data["partial"].append(row)
+        # ...and the goals for sets that are not on that list: complete ones, or ones with no part yet
+        listed = {r["slug"] for r in split["partial"]}
+        for slug, goal in wanted.items():
+            if slug in listed:
+                continue
+            r = {"slug": slug, **analysis.set_progress(cat["sets"][slug], inv["items"], goal["target"])}
+            row = _set_payload(cat, r, marks, goal)
+            row["plan"] = purchase_plan(state, cat["sets"][slug], r)
+            data["goal_sets"].append(row)
+        data["goal_sets"].sort(key=lambda row: row["title"].lower())
+        for row in data["complete"] + data["partial"] + data["goal_sets"]:
+            row.update(foundry.get(row["slug"], {}))
         data["inventory"]["unknown"] = sorted(s for s in inv["items"] if s not in cat["part_index"])
         data["mastery"] = {"updated_at": marks["updated_at"], "marked": len(marks["items"])}
     return data
@@ -737,21 +847,29 @@ def sellers_of_part(top: Dict[str, Any], item_en: str, units: int) -> List[Dict[
     return out
 
 
-def parts_market(state: AppState, slug: str, force: bool, scope: str = "all") -> Dict[str, Any]:
+def parts_market(state: AppState, slug: str, force: bool, scope: str = "all",
+                 target: Optional[int] = None) -> Dict[str, Any]:
     """Live prices of a set's parts.
 
     scope="all":     every part; `total` is the price of one set bought part by part.
-    scope="missing": only the parts the inventory lacks for the next full copy;
-                     `total` is what it costs to buy exactly those.  Each part also comes with its
-                     cheapest sellers who are in the game (sellers_of_part) -- from the same answer
-                     of the market that gave the price, so no further request is made for them.
+    scope="missing": only the parts the inventory lacks for the next full copy -- or, when the set
+                     has a goal (or `target` is given: a goal being tried on), for that many copies;
+                     `total` is what it costs to buy exactly those from the cheapest sellers
+                     (analysis.buy_cost: three of a part are the three cheapest, not thrice the
+                     lowest price).  Each part also comes with its cheapest sellers who are in the
+                     game (sellers_of_part) -- from the same answer of the market that gave the
+                     price, so no further request is made for them.  The set itself is asked about
+                     too: `plan` weighs the purchase against what the finished sets sell for.
     scope="spare":   only the parts left over beyond the full copies; `total` is what they sell for.
     """
     cat = state.catalog
     if not cat or slug not in cat["sets"]:
         raise KeyError(slug)
     st = cat["sets"][slug]
-    progress = analysis.set_progress(st, inventory.load()["items"])
+    if scope == "missing" and target is None:
+        goal = goals.load()["goals"].get(slug)
+        target = goal["target"] if goal else None
+    progress = analysis.set_progress(st, inventory.load()["items"], target if scope == "missing" else None)
     lacking = {m["slug"]: m["count"] for m in progress["missing"]}
     spare = {m["slug"]: m["count"] for m in progress["spare"]}
     parts = []
@@ -764,7 +882,7 @@ def parts_market(state: AppState, slug: str, force: bool, scope: str = "all") ->
         units = lacking[p["slug"]] if scope == "missing" else spare[p["slug"]] if scope == "spare" else p["quantity"]
         row: Dict[str, Any] = {"slug": p["slug"], "units": units, "price": None, "basis": None}
         if scope == "missing":
-            row.update(sellers=[], orders_at=None)
+            row.update(sellers=[], orders_at=None, cost=None, exact=False)
         try:
             top, meta = state.wfm.top_orders(p["slug"], force=force)
             price = analysis.price_from_orders(top)
@@ -773,16 +891,45 @@ def parts_market(state: AppState, slug: str, force: bool, scope: str = "all") ->
             if isinstance(when, (int, float)):
                 asked_at.append(when)
             if scope == "missing":
-                row.update(sellers=sellers_of_part(top, p["en"], units), orders_at=when)
+                cost = analysis.buy_cost(top, units)
+                row.update(sellers=sellers_of_part(top, p["en"], units), orders_at=when,
+                           cost=cost["total"], exact=cost["exact"])
         except FetchError as exc:
             errors.append(f"{p['slug']}: {exc}")
-        if row["price"] is None:
+        worth = row["cost"] if scope == "missing" else row["price"] * units if row["price"] is not None else None
+        if worth is None:
             total = None
         elif total is not None:
-            total += row["price"] * units
+            total += worth
         parts.append(row)
-    return {"slug": slug, "scope": scope, "parts": parts, "total": total, "errors": errors,
-            "oldest_at": min(asked_at, default=None), "ttl_orders": config.TTL_TOP_ORDERS}
+    out = {"slug": slug, "scope": scope, "parts": parts, "total": total, "errors": errors,
+           "oldest_at": min(asked_at, default=None), "ttl_orders": config.TTL_TOP_ORDERS}
+    if scope == "missing":
+        try:
+            # what the finished set sells for; never forced: the page has usually just asked about the
+            # set, and "ask the sellers anew" is about the parts
+            state.wfm.top_orders(slug)
+        except FetchError as exc:
+            errors.append(f"{slug}: {exc}")
+        out["target"] = progress["target"]
+        out["plan"] = purchase_plan(state, st, progress)
+    return out
+
+
+def goal_preview(state: AppState, slug: str, target: int) -> Dict[str, Any]:
+    """A goal being tried on, before it is written down: the set as it would stand with `target`
+    copies wanted, and what the market says about the parts that would have to be bought."""
+    cat = state.catalog
+    if not cat or slug not in cat["sets"]:
+        raise KeyError(slug)
+    st = cat["sets"][slug]
+    items = inventory.load()["items"]
+    have = analysis.set_progress(st, items)["complete"]
+    target = max(have + 1, min(goals.MAX_TARGET, int(target)))
+    row = {"slug": slug, **analysis.set_progress(st, items, target)}
+    payload = _set_payload(cat, row, mastery.load(), goals.load()["goals"].get(slug))
+    payload.update(foundry_links(cat, items).get(slug, {}))
+    return {"set": payload, "market": parts_market(state, slug, False, "missing", target)}
 
 
 MAX_BOUGHT = 99
@@ -1005,6 +1152,8 @@ def settings_payload(force: bool = False) -> Dict[str, Any]:
         "languages": settings.languages(),
         "provider": conf["provider"],
         "providers": [st for st in states if st],
+        # the prime parts: what the user chose ("" -- nothing yet), who reads them now and whether the built-in reading can
+        "parts_reader": conf["parts_reader"], "parts_reader_now": localread.chosen(), "local": localread.status(force),
         "parallel": conf["parallel"],
         "check_updates": conf["check_updates"],
         "proxy": {"set": bool(vault.proxy()), "hint": vault.proxy_hint()},
@@ -1034,6 +1183,10 @@ def change_settings(state: AppState, payload: Dict[str, Any]) -> Dict[str, Any]:
         if payload["provider"] not in settings.PROVIDERS:
             raise ValueError(tr("Неизвестное подключение"))
         patch["provider"] = payload["provider"]
+    if "parts_reader" in payload:
+        if payload["parts_reader"] not in ("",) + settings.PARTS_READERS:
+            raise ValueError(tr("Неизвестный способ чтения"))
+        patch["parts_reader"] = payload["parts_reader"]
     if "parallel" in payload:
         patch["parallel"] = payload["parallel"]
     for key in ("check_updates", "welcomed"):
@@ -1155,6 +1308,16 @@ class Handler(BaseHTTPRequestHandler):
                     return self._error(400, "bad slug")
                 scope = part_scope((q.get("scope") or [""])[0])
                 return self._json(parts_market(st, slug, (q.get("force") or ["0"])[0] == "1", scope))
+            if path == "/api/goals/preview":
+                slug = (q.get("slug") or [""])[0]
+                if not valid_slug(slug):
+                    return self._error(400, "bad slug")
+                try:
+                    target = int((q.get("target") or ["0"])[0])
+                except ValueError:
+                    return self._error(400, "bad target")
+                st.ensure_catalog()
+                return self._json(goal_preview(st, slug, target))
             if path == "/api/parts":
                 return self._json({"parts": all_parts(st)})
             if path == "/api/ducats":
@@ -1265,6 +1428,15 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/inventory/dismiss-review":
                 inventory.dismiss_review(int(payload.get("index", -1)))
                 st._inv_mtime = inventory.mtime()
+                return self._json(overview(st))
+            if path in ("/api/goals/set", "/api/goals/remove"):
+                if not st.catalog:
+                    return self._error(409, tr("Справочник комплектов ещё не загружен"))
+                slug = str(payload.get("slug") or "")
+                if path == "/api/goals/set":
+                    goals.set_goal(slug, payload.get("target"), payload.get("note"), st.catalog, inventory.load()["items"])
+                else:
+                    goals.remove(slug)
                 return self._json(overview(st))
             if path == "/api/mastery/set":
                 if not st.catalog:

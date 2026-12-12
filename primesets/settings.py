@@ -17,11 +17,13 @@ SETTINGS_FILE = config.DATA_DIR / "settings.json"
 PROVIDERS = ("claude_cli", "codex_cli", "anthropic_api", "openai_api", "deepseek_api", "gemini_api")
 DEFAULT_PROVIDER = "claude_cli"
 DEFAULT_PARALLEL = 3
+PARTS_READERS = ("local", "ai")     # who reads the prime parts: the built-in reading or the connection above
 
 DEFAULTS: Dict[str, Any] = {
     "language": "",            # "" -- the language of Windows, if the app speaks it
     "game_language": "",       # "" -- the same as the interface
     "provider": DEFAULT_PROVIDER,
+    "parts_reader": "",        # "" -- the built-in reading wherever it can work, otherwise the connection
     "models": {},              # provider -> model ("" or absent: the provider's own default)
     "base_urls": {},           # provider -> another address of its API (a compatible gateway)
     "use_proxy": [],           # providers that go through the proxy kept in the vault
@@ -48,6 +50,7 @@ def _clean(raw: Dict[str, Any]) -> Dict[str, Any]:
     data["language"] = raw.get("language") if i18n.valid(raw.get("language")) else ""
     data["game_language"] = raw.get("game_language") if i18n.valid(raw.get("game_language")) else ""
     data["provider"] = raw.get("provider") if raw.get("provider") in PROVIDERS else DEFAULT_PROVIDER
+    data["parts_reader"] = raw.get("parts_reader") if raw.get("parts_reader") in PARTS_READERS else ""
     models = raw.get("models") if isinstance(raw.get("models"), dict) else {}
     # settings written by hand for the first version of the app
     if "claude_cli" not in models and isinstance(raw.get("recognize_model"), str) and raw["recognize_model"]:
@@ -82,7 +85,7 @@ def save(patch: Dict[str, Any]) -> Dict[str, Any]:
     """Merge the given keys into the file.  Values are validated; unknown keys of the patch are ignored."""
     with _lock:
         data = _read_file()
-        for key in ("language", "game_language", "provider", "parallel"):
+        for key in ("language", "game_language", "provider", "parts_reader", "parallel"):
             if key in patch:
                 data[key] = patch[key]
         for key in ("check_updates", "welcomed"):
@@ -128,6 +131,11 @@ def game_language() -> str:
 
 def provider() -> str:
     return load()["provider"]
+
+
+def parts_reader() -> str:
+    """Who reads the prime parts: "local", "ai" or "" (not chosen: see localread.chosen)."""
+    return load()["parts_reader"]
 
 
 def model(pid: str) -> str:

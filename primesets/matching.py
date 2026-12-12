@@ -171,6 +171,19 @@ class Matcher:
                 return Match("unmatched", note=tr("нет такого названия в каталоге"), suggestions=suggestions,
                              score=ranked[0][0] if ranked else 0.0)
 
+        return self._verdict(slug, is_bp, bp_in_name, status, score, sure, suggestions)
+
+    def judge(self, slug: str, blueprint: Optional[bool]) -> Match:
+        """The verdict for a part that is already known by its slug: only the blueprint rule is left to apply.
+
+        blueprint -- was the word for "blueprint" seen in the caption (None: unknown).
+        """
+        if slug not in self.parts:
+            return Match("unmatched", note=tr("нет такого названия в каталоге"))
+        return self._verdict(slug, blueprint, bool(blueprint), "exact", 1.0, True, [])
+
+    def _verdict(self, slug: str, is_bp: Optional[bool], bp_in_name: bool, status: str, score: float, sure: bool,
+                 suggestions: List[str]) -> Match:
         part = self.parts[slug]
         note = ""
         if part["blueprint"] and is_bp is False:

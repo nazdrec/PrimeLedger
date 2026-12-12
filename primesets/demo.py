@@ -61,6 +61,9 @@ RELICS = [
     ("Neo F3", "radiant", 1), ("Axi A22", "intact", 2), ("Axi D6", "exceptional", 1), ("Axi S21", "intact", 1),
 ]
 
+# goals of the example: set -> how many full copies are wanted
+GOALS: Dict[str, int] = {"saryn_prime_set": 4}
+
 _since: Optional[str] = None
 
 

@@ -343,7 +343,8 @@ class WebApis(Base):
         for pid in ("openai_api", "deepseek_api", "gemini_api", "anthropic_api"):
             vault.put(pid, KEY)
         settings.save({"base_urls": {"openai_api": self.api.url + "/v1", "deepseek_api": self.api.url,
-                                     "gemini_api": self.api.url + "/v1beta", "anthropic_api": self.api.url}})
+                                     "gemini_api": self.api.url + "/v1beta", "anthropic_api": self.api.url},
+                       "parts_reader": "ai"})       # the prime parts go through the connection in these tests
 
     def tearDown(self):
         self.api.close()
@@ -493,6 +494,7 @@ class PendingReading(Base):
 
     def setUp(self):
         super().setUp()
+        settings.save({"parts_reader": "ai"})
         os.environ["PRIMESETS_CLAUDE_CMD"] = json.dumps(FAKE_CLAUDE)
         os.environ["FAKE_RECOGNIZE_MODE"] = "ok"
         self.data = Path(_TMP.name) / "fake_pending.json"
