@@ -98,8 +98,10 @@ Prime parts too, if you prefer: *Settings → Reading Prime parts*.
 account (Russian client, 2560×1440): 240 screenshots, 4,405 tiles. Every name and every number
 came out the same as what had been entered from those screenshots before — except four tiles, and
 on those it was the earlier AI reading that had been wrong — and not one tile had to be asked
-about. Other screen sizes, interface themes and game languages have not been tried on real
-screenshots: there more tiles may go to the review step, and if they are too many, let the AI
+about. On a second account at 1920×1080 (36 screenshots, 672 tiles) every tile the app read on its
+own was right, and 29 tiles went to the review step. Other screen sizes, interface themes and game
+languages have not been tried on real screenshots: there more tiles may go to the review step, and
+if they are too many, let the AI
 connection read the Prime parts. Reading through Claude Code was checked on real screenshots too
 (the same client: 51 screenshots, every part matched; the Riven Mod and relic screens — one
 screenshot of each). The other five connections are covered by

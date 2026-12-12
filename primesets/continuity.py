@@ -103,6 +103,7 @@ _pages: "OrderedDict[Tuple, _Page]" = OrderedDict()        # a few recent pages:
 _joins: Dict[Tuple, Join] = {}
 _grids: Dict[Tuple, Tuple[bool, Tuple[int, int]]] = {}
 _marks: Dict[Tuple, Optional[Tuple[float, float]]] = {}    # where the scrollbar thumb stands on a screenshot
+_found: Dict[Tuple, Optional[Dict[str, Any]]] = {}         # where the tiles stand on a screenshot (grid)
 _PAGE_CACHE = 12
 WORKERS = max(1, min(4, (os.cpu_count() or 2) - 1))
 _RESULT_CACHE = 800
@@ -123,6 +124,7 @@ def forget() -> None:
         _joins.clear()
         _grids.clear()
         _marks.clear()
+        _found.clear()
 
 
 def _key(path: Path) -> Optional[Tuple[str, int, int]]:
@@ -154,16 +156,10 @@ def _grow(img: Any, radius: int) -> Any:
     return out
 
 
-def _lattice(coarse: Any) -> Optional[Tuple[float, float, int]]:
-    """Is this a grid of tiles?  Tiles stand in columns with empty gaps of equal spacing between them.
-
-    Returns (x where the first column begins, column pitch, number of columns) or None.
-    The foundry's wide cards, the profile and everything else give no such gaps.
-    """
+def _calm_middles(coarse: Any) -> Optional[List[float]]:
+    """The middles of the calm stretches of a coarse edge image, left to right (None: an almost empty picture)."""
     from PIL import Image
-    w, h = coarse.size
-    if h < 8 or w < 60:
-        return None
+    w, _h = coarse.size
     profile = coarse.resize((w, 1), Image.BOX).tobytes()
     scan = profile[: round(w * 0.74)]
     level = sorted(scan)[len(scan) // 2]
@@ -182,7 +178,21 @@ def _lattice(coarse: Any) -> Optional[Tuple[float, float, int]]:
             else:
                 gaps.append([start, x])
             start = None
-    centres = [(a + b) / 2 for a, b in gaps if a > 0 and b - a >= 2]     # a > 0: the left margin is not a gap
+    return [(a + b) / 2 for a, b in gaps if a > 0 and b - a >= 2]       # a > 0: the left margin is not a gap
+
+
+def _lattice(coarse: Any) -> Optional[Tuple[float, float, int]]:
+    """Is this a grid of tiles?  Tiles stand in columns with empty gaps of equal spacing between them.
+
+    Returns (x where the first column begins, column pitch, number of columns) or None.
+    The foundry's wide cards, the profile and everything else give no such gaps.
+    """
+    w, h = coarse.size
+    if h < 8 or w < 60:
+        return None
+    centres = _calm_middles(coarse)
+    if centres is None:
+        return None
     # the longest row of gaps one pitch apart; a gap's centre wanders a little with what the tiles show
     best: Tuple[int, float, float, float] = (0, 0.0, 0.0, 0.0)          # (gaps, -error, first centre, pitch)
     for i in range(len(centres)):
@@ -198,14 +208,28 @@ def _lattice(coarse: Any) -> Optional[Tuple[float, float, int]]:
                     err = abs(pos - n)
                     if err <= 0.12 and (n not in hits or err < hits[n][0]):
                         hits[n] = (err, c)
-                run = [0]
-                while run[-1] + 1 in hits:
-                    run.append(run[-1] + 1)
-                while run[0] - 1 in hits:
-                    run.insert(0, run[0] - 1)
+                # One gap of the row may be missing: bright pictures that reach the edges of two neighbouring
+                # tiles (or subtitles drawn over the list) fill it with edges -- the tiles still stand where they stand.
+                run, holes = [0], 0
+                while True:
+                    if run[-1] + 1 in hits:
+                        run.append(run[-1] + 1)
+                    elif not holes and run[-1] + 2 in hits:
+                        run.append(run[-1] + 2)
+                        holes += 1
+                    else:
+                        break
+                while True:
+                    if run[0] - 1 in hits:
+                        run.insert(0, run[0] - 1)
+                    elif not holes and run[0] - 2 in hits:
+                        run.insert(0, run[0] - 2)
+                        holes += 1
+                    else:
+                        break
                 error = sum(hits[n][0] for n in run) / len(run)
                 span = hits[run[-1]][1] - hits[run[0]][1]
-                cand = (len(run), -error, hits[run[0]][1], span / max(1, len(run) - 1))
+                cand = (len(run), -error, hits[run[0]][1], span / max(1, run[-1] - run[0]))
                 if cand[:2] > best[:2]:
                     best = cand
     count, _error, first, pitch = best
@@ -331,6 +355,23 @@ def grid(path: Path) -> Optional[Dict[str, Any]]:
     screenshot shows no tile grid.  The rows go from the top; a row cut by the upper or the lower
     edge of the list is among them when a fair part of it is visible -- as a person would count them.
     """
+    key = _key(path)
+    if key is None:
+        return None
+    with _lock:
+        if key in _found:
+            known = _found[key]
+            return None if known is None else {"cols": list(known["cols"]), "rows": list(known["rows"]),
+                                               "size": known["size"]}
+    found = _measure(path)
+    with _lock:
+        if len(_found) > _RESULT_CACHE:
+            _found.clear()
+        _found[key] = found
+    return None if found is None else {"cols": list(found["cols"]), "rows": list(found["rows"]), "size": found["size"]}
+
+
+def _measure(path: Path) -> Optional[Dict[str, Any]]:
     size = _size(path)
     if not size:
         return None
@@ -383,16 +424,184 @@ def grid(path: Path) -> Optional[Dict[str, Any]]:
         return None
     band_top = _band_rows(size[1], size[1])[0]
     scale = page.scale
+    left, pitch, tile, top0, row = left / scale, pitch / scale, tile / scale, (phase - row) / scale, row / scale
+    # The coarse picture finds the grid, but a pitch a fraction of its pixel off adds up to twenty pixels of the
+    # screenshot at the far column or row, and its gaps put the columns up to twelve pixels aside (measured on
+    # 1080- and 1440-line screenshots).  In the screenshot's own pixels the pitch is the shift at which the list
+    # best matches itself, and every tile has a thin light frame: the columns stand where the frames are, the rows
+    # where the frames go down the screen.
+    fine = page.fine
+    fw, fh = fine.size
+    across = fine.resize((fw, 1), Image.BOX).tobytes()
+    step = _period(across, round(left), round(left + cols * pitch), pitch, cols - 1)
+    if step:
+        offsets = sorted(x / scale - round((x / scale - left) / pitch) * step for x in _calm_middles(coarse) or []
+                         if 1 <= round((x / scale - left) / pitch) < cols
+                         and abs(x / scale - left - round((x / scale - left) / pitch) * pitch) <= 0.12 * pitch)
+        if offsets:
+            left = offsets[len(offsets) // 2]
+        pitch = step
+        tile = TILE_SHARE * pitch
+    grey = _grey_band(path, band_top, fw, fh)
+    if grey is not None:
+        light = grey.resize((fw, 1), Image.BOX).tobytes()
+        framed = _frame(light, left + (pitch - tile) / 2, pitch, cols, pitch - tile)
+        if framed is not None:
+            first, pitch = framed
+            tile = TILE_SHARE * pitch
+            left = first - (pitch - tile) / 2
+    xa, xb = max(0, round(left)), min(fw, round(left + cols * pitch))
+    if xb - xa > 8:
+        down = fine.crop((xa, 0, xb, fh)).resize((1, fh), Image.BOX).tobytes()
+        step = _period(down, 0, fh, row, int(fh / row))
+        if step and ROW_PITCH[0] * pitch <= step <= ROW_PITCH[1] * pitch:
+            row = step
+            frames = _down_frames(grey, left + (pitch - tile) / 2, pitch, tile, cols) if grey is not None else None
+            top0 = _row_phase(frames or down, row, tile)
     rows = []
-    top = phase - row
-    while top < h:
-        seen = (min(h, top + tile) - max(0.0, top)) / tile
+    top = top0
+    while top < fh:
+        seen = (min(fh, top + tile) - max(0.0, top)) / tile
         if seen >= ROW_VISIBLE:
-            rows.append((band_top + round(max(0.0, top) / scale), band_top + round(min(h, top + tile) / scale)))
+            rows.append((band_top + round(max(0.0, top)), band_top + round(min(fh, top + tile))))
         top += row
     edge = (pitch - tile) / 2
-    columns = [(round((left + c * pitch + edge) / scale), round((left + c * pitch + edge + tile) / scale)) for c in range(cols)]
+    columns = [(round(left + c * pitch + edge), round(left + c * pitch + edge + tile)) for c in range(cols)]
     return {"cols": columns, "rows": rows, "size": size}
+
+
+PERIOD_SPREAD = 0.04            # the pitch measured in full size is looked for this share around the coarse one
+FRAME_REACH = 0.06              # the frames of the tiles are looked for this share of the pitch around the coarse columns
+FRAME_SPREAD = 0.012            # ...with a pitch this share of it around the measured one
+
+
+def _grey_band(path: Path, top: int, width: int, height: int) -> Any:
+    """The list band of the screenshot in grey, in its own pixels (None when it cannot be read again)."""
+    from PIL import Image
+    try:
+        with Image.open(path) as im:
+            return im.convert("L").crop((0, top, width, top + height))
+    except Exception:
+        return None
+
+
+def _frame(profile: bytes, first: float, pitch: float, cols: int, gap: float) -> Optional[Tuple[float, float]]:
+    """(left edge of the first tile, pitch) that put the edges of the tiles on their thin light frames: a step up
+    at the left edge of a tile, a step down where the tile before it ended `gap` earlier, and nothing but the calm
+    background between the two.  Looked for near the given ones; None when no such place shows the frames."""
+    n = len(profile)
+    width = round(gap)
+    if width < 5:
+        return None
+    score = [None] * n                      # how much a left edge of a tile at x looks like one
+    for x in range(width + 1, n - 1):
+        between = profile[x - width + 2:x - 1]
+        score[x] = ((profile[x + 1] - profile[x - 1]) + (profile[x - width - 1] - profile[x - width + 1])
+                    - (max(between) - min(between)))
+    reach, spread = int(FRAME_REACH * pitch), FRAME_SPREAD * pitch
+    best: Optional[Tuple[float, float, float]] = None
+    steps = int(2 * spread / 0.1)
+    for s in range(steps + 1):
+        step = pitch - spread + s * 0.1
+        for shift in range(-reach, reach + 1):
+            total, count = 0.0, 0
+            for k in range(cols + 1):           # the last one: where the tile before ends
+                x = round(first + shift + k * step)
+                if 0 <= x < n and score[x] is not None:
+                    total += score[x]
+                    count += 1
+            if count > cols // 2 and (best is None or total / count > best[0]):
+                best = (total / count, first + shift, step)
+    return (best[1], best[2]) if best and best[0] > 0 else None
+
+
+def _down_frames(grey: Any, first: float, pitch: float, tile: float, cols: int) -> Optional[bytes]:
+    """The light down the side frames of the tiles: high along a tile, low in the gap between two rows."""
+    from PIL import Image
+    w, h = grey.size
+    strips = []
+    for c in range(cols):
+        for x in (round(first + c * pitch), round(first + c * pitch + tile) - 2):
+            if 0 <= x and x + 2 <= w:
+                strips.append(grey.crop((x, 0, x + 2, h)).resize((1, h), Image.BOX).tobytes())
+    if len(strips) < 4:
+        return None
+    return bytes(round(sum(s[y] for s in strips) / len(strips)) for y in range(h))
+
+
+def _period(profile: bytes, start: int, end: int, guess: float, repeats: int) -> Optional[float]:
+    """The period of the pattern in profile[start:end] near `guess`: the shift at which the pattern best matches
+    itself, taken over `repeats` periods at once (one tenth of a pixel over five periods is half a pixel).
+    None when the best match lies at the edge of the range looked at: no clear period there."""
+    import operator
+    seg = list(profile[max(0, start):min(len(profile), end)])
+    n = len(seg)
+    spread = PERIOD_SPREAD * guess
+    repeats = min(repeats, int((n - 10) / (guess + spread + 2)))
+    if repeats < 1:
+        return None
+    mean = sum(seg) / n
+    seg = [v - mean for v in seg]
+    known: Dict[int, float] = {}
+
+    def corr(lag: int) -> float:
+        if lag not in known:
+            known[lag] = sum(map(operator.mul, seg[:n - lag], seg[lag:])) / (n - lag)
+        return known[lag]
+
+    def score(q: float) -> float:
+        total = 0.0
+        for k in range(1, repeats + 1):
+            x = k * q
+            i = int(x)
+            total += corr(i) * (i + 1 - x) + corr(i + 1) * (x - i)
+        return total
+
+    def best(lo: float, hi: float, step: float) -> float:
+        found, q = (None, lo), lo
+        while q <= hi + 1e-9:
+            s = score(q)
+            if found[0] is None or s > found[0]:
+                found = (s, q)
+            q += step
+        return found[1]
+
+    q = best(guess - spread, guess + spread, 0.5)
+    if abs(q - guess) > spread - 0.75:
+        return None
+    return best(q - 0.5, q + 0.5, 0.05)
+
+
+def _row_phase(profile: bytes, row: float, tile: float) -> float:
+    """Where the first row begins (it may begin above the picture): the rows stand out the most from the gaps."""
+    h = len(profile)
+    total = [0]
+    for v in profile:
+        total.append(total[-1] + v)
+
+    def mean(a: float, b: float) -> Optional[float]:
+        a, b = max(0, round(a)), min(h, round(b))
+        return (total[b] - total[a]) / (b - a) if b > a else None
+
+    gap = row - tile
+    found = (None, 0.0)
+    phase = 0.0
+    while phase < row:
+        inside, between = [], []
+        top = phase - row
+        while top < h:
+            a, b = mean(top, top + tile), mean(top - gap, top)
+            if a is not None:
+                inside.append(a)
+            if b is not None:
+                between.append(b)
+            top += row
+        if inside and between:
+            contrast = sum(inside) / len(inside) - sum(between) / len(between)
+            if found[0] is None or contrast > found[0]:
+                found = (contrast, phase - row)
+        phase += 0.5
+    return found[1]
 
 
 def tile_box(path: Path, row: int, col: int, margin: float = 0.06) -> Optional[Tuple[int, int, int, int]]:

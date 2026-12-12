@@ -44,6 +44,9 @@ LANGS = ("ru", "en", "de", "fr", "pl")      # scripts the word matching was writ
 
 CAPTION_TOP = 0.58          # a caption never climbs higher than this share of the tile
 LINE_PITCH = 0.113          # the lines of a caption stand this share of the tile apart
+DESCENDER = 0.04            # the tails of «р», «у», «д» hang no further than this share of the tile below their line
+BASE_PITCH = 0.1095         # from the baseline of one line of a caption to the next (0.108-0.111 at 1440 and at 1080 lines)
+PITCH_SLACK = 0.012
 MAX_LINES = 4
 INK_DIST = 40               # how far from the letter colour a pixel may be and still be ink (at 256-pixel tiles)
 PAGE_TILE = 512             # on the page a caption is as large as if its tile were this many pixels wide
@@ -76,6 +79,9 @@ RING_WIDTH = (0.085, 0.14)  # the circle with the tick, as a share of the tile
 RING_SHAPE = (0.85, 1.18)   # its width to its height
 RING_ZONE = (0.27, 0.18)    # the circle never reaches further right and further down than this share of the tile
 CORNER_AGAIN = (1.5, 2.0)   # a corner whose badge was not understood is looked at again with the colour net this much wider
+# The circle is a ring: its ink covers 0.27-0.32 of its box (at 1440 and at 1080 lines); the small figure of a
+# built part, whose pieces run together on a small screen, is solid: 0.42-0.46.
+SOLID = 0.37
 DIGIT_FAR = 0.16            # a digit further from its shape than this is not trusted...
 DIGIT_LEAD = 0.02           # ...nor one that is nearly as close to another shape
 # (2675 digits of real screenshots: the furthest right one was 0.14 from its shape, the smallest lead was 0.025)
@@ -248,8 +254,12 @@ class Captions:
             else:
                 for span in (3, 2):                     # «Г лефа», «Сари н а»: the pieces of one word
                     if i + span <= len(tokens):
-                        glued, gscore = self.snap("".join(tokens[i:i + span]))
-                        if glued and gscore >= MERGED and (best is None or gscore > best[1]):
+                        joined = "".join(tokens[i:i + span])
+                        glued, gscore = self.snap(joined)
+                        # The pieces of one word make that word, not a longer one: «ч еж валькирия» is not
+                        # «валькирия» -- it is a misread word in front of it (there «Чертёж» was lost).
+                        if (glued and gscore >= MERGED and abs(len(joined) - len(glued)) <= 1
+                                and (best is None or gscore > best[1])):
                             best = (glued, gscore, span)
                 if best is None and word:
                     best = (word, score, 1)
@@ -392,15 +402,33 @@ def _caption_lines(mask: Any, tile: int) -> List[Tuple[int, int, int, int]]:
     centred like a caption line, or stands too far above the caption, ends the search.
     """
     from PIL import Image
-    w, _h = mask.size
+    w, h = mask.size
     pitch = LINE_PITCH * tile
     rows = _profile(mask, False)
+    reach = max(2, round(DESCENDER * tile))
+
+    def hang(end: int, stop: int) -> int:
+        """The rows under a line down to which a descender goes on: on a small screen the stem of «р» or «у»
+        is one pixel wide, and rows that hold one pixel of ink are not rows of a band."""
+        y = end
+        while y < stop and y - end < reach and rows[y] >= 1:
+            y += 1
+        return y
+
     bands: List[Tuple[int, int]] = []
     for a, b in _runs(rows, 2, 0):
-        if bands and a - bands[-1][1] <= max(2, round(0.016 * tile)) and bands[-1][1] - bands[-1][0] < 0.045 * tile:
-            bands[-1] = (bands[-1][0], b)
-        else:
-            bands.append((a, b))
+        if bands:
+            pa, pb = bands[-1]
+            if hang(pb, a) >= a and b - a < 0.045 * tile and b - pb <= reach:
+                bands[-1] = (pa, b)                 # the lower end of a descender, cut off by its thin stem
+                continue
+            if a - pb <= max(2, round(0.016 * tile)) and pb - pa < 0.045 * tile:
+                bands[-1] = (pa, b)                 # the dots of «ё», the breve of «й»: on the letters under them
+                continue
+            bands[-1] = (pa, hang(pb, a))
+        bands.append((a, b))
+    if bands:
+        bands[-1] = (bands[-1][0], hang(bands[-1][1], h))
     cut: List[Tuple[int, int]] = []
     for a, b in bands:
         if b - a < 0.05 * tile:
@@ -426,10 +454,33 @@ def _caption_lines(mask: Any, tile: int) -> List[Tuple[int, int, int, int]]:
             if lines:
                 break
             continue
+        if lines:
+            # The lines of a caption stand one line pitch apart, to a pixel.  Ink above the caption at another
+            # distance that does not even look like letters on a line is the picture of the item.
+            off = abs(_baseline(mask, lines[0]) - _baseline(mask, (xa, a, xb, b)) - BASE_PITCH * tile)
+            if off > PITCH_SLACK * tile and _letters(mask, (xa, a, xb, b), tile) < 3:
+                break
         lines.insert(0, (xa, a, xb, b))
         if len(lines) == MAX_LINES:
             break
     return lines
+
+
+def _baseline(mask: Any, box: Tuple[int, int, int, int]) -> int:
+    """The row the letters of a line stand on: the last row of the dense middle of the line."""
+    xa, a, xb, b = box
+    rows = _profile(mask.crop((xa, a, xb, b)), False)
+    top = max(rows) or 1
+    return a + max(i for i, v in enumerate(rows) if v >= 0.35 * top) + 1
+
+
+def _letters(mask: Any, box: Tuple[int, int, int, int], tile: int) -> int:
+    """How many pieces of ink in the box are of a letter's size and stand on the line's baseline."""
+    xa, a, xb, b = box
+    base = _baseline(mask, box) - a
+    slack = max(1, round(0.012 * tile))
+    return sum(1 for x0, y0, x1, y1 in _blobs(mask.crop(box))
+               if 0.03 * tile <= y1 - y0 <= 0.1 * tile and x1 - x0 <= 0.2 * tile and abs(y1 - base) <= slack)
 
 
 def _as_row(mask: Any, found: List[Tuple[int, int, int, int]], tile: int) -> Tuple[Any, List[Tuple[int, int, int, int]]]:
@@ -504,13 +555,17 @@ def _blobs(box: Any) -> List[Tuple[int, int, int, int]]:
     return sorted(out)
 
 
+def _filled(box: Any, b: Tuple[int, int, int, int]) -> float:
+    """The share of the piece's box its ink covers."""
+    from PIL import Image
+    return sum(box.crop(b).point(_HARD).resize((1, 1), Image.BOX).tobytes()) / 255
+
+
 def _thin(box: Any, b: Tuple[int, int, int, int], tile: int) -> bool:
     """Is this piece of ink a stroke -- a line or an arc -- and not a solid shape (the small figure of a built part)?"""
-    from PIL import Image
     if min(b[2] - b[0], b[3] - b[1]) <= 0.03 * tile:
         return True
-    filled = sum(box.crop(b).point(_HARD).resize((1, 1), Image.BOX).tobytes()) / 255
-    return filled <= 0.4
+    return _filled(box, b) <= 0.4
 
 
 def _corner_number(box: Any, tile: int) -> Tuple[Optional[List[Tuple[int, int, int, int]]], bool]:
@@ -529,8 +584,10 @@ def _corner_number(box: Any, tile: int) -> Tuple[Optional[List[Tuple[int, int, i
         if near and RING_WIDTH[0] * tile <= bw <= RING_WIDTH[1] * tile and RING_SHAPE[0] <= bw / bh <= RING_SHAPE[1]:
             ring = b
             break
-        if near and bw >= 0.07 * tile and 0.07 * tile <= bh <= 0.17 * tile:
-            odd = True                              # nearly a circle, or a circle run together with a digit: better ask
+        if near and bw >= 0.07 * tile and 0.07 * tile <= bh <= 0.17 * tile and _filled(box, b) < SOLID:
+            # Nearly a circle, or a circle run together with a digit: better ask.  (A solid shape there is the
+            # small figure of a part that is already built: on a small screen its pieces run together.)
+            odd = True
     if ring is None:
         if not odd:
             # The circle may have come apart into arcs (a stretched or blurred picture): pieces that together
