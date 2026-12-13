@@ -61,12 +61,16 @@ exe instead (a portable copy), create a folder named `data` beside `PrimeLedger.
 ## Who reads your screenshots
 
 **Prime parts — the app itself.** The list of Prime parts (*Inventory → Sell*) is read by plain
-code and the text recognition that is a part of Windows: no AI model, no account, and the
+code and a text recogniser on the same computer: no account, no AI connection, and the
 screenshots do not leave your computer. What it is not sure about — a caption or a number in the
 corner — it does not guess: the tile goes to the review step together with its picture, and you
-confirm it or put it right. The built-in reading needs Windows text recognition for the language
-your game runs in (a Windows in that language has it; otherwise add the language in *Windows
-Settings → Time & language → Language & region*). It does not read the Chinese client.
+confirm it or put it right. The Russian game client is read by the line recogniser of
+[PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) (the PP-OCRv5 model, fine-tuned on the game's captions;
+Apache 2.0 license),
+built into the exe together with [ONNX Runtime](https://github.com/microsoft/onnxruntime); where it
+has doubts, Windows text recognition gives a second opinion. Other game languages need Windows
+text recognition for that language (a Windows in that language has it; otherwise add the language
+in *Windows Settings → Time & language → Language & region*). It does not read the Chinese client.
 
 **Riven Mods, Relics and the Foundry screen — an AI model.** You choose how to reach it:
 **Settings** (the sliders button at the top) → *AI connection*. Every person connects **their own**
@@ -99,7 +103,7 @@ account (Russian client, 2560×1440): 240 screenshots, 4,405 tiles. Every name a
 came out the same as what had been entered from those screenshots before — except four tiles, and
 on those it was the earlier AI reading that had been wrong — and not one tile had to be asked
 about. On a second account at 1920×1080 (36 screenshots, 672 tiles) every tile the app read on its
-own was right, and 29 tiles went to the review step. Other screen sizes, interface themes and game
+own was right, and since 1.3.2 none had to go to the review step (29 in 1.3.1). Other screen sizes, interface themes and game
 languages have not been tried on real screenshots: there more tiles may go to the review step, and
 if they are too many, let the AI
 connection read the Prime parts. Reading through Claude Code was checked on real screenshots too
@@ -160,8 +164,9 @@ A sold set is easiest to take off the list with the *Sold…* button in its row.
   The app does not capture the screen, presses no keys and has no contact with the game.
 - The app cannot see a trade: the journal of sales is what you marked yourself with the "Sold"
   button, and a purchase is what you marked with "Bought".
-- The built-in reading of Prime parts works on your computer, with the text recognition of
-  Windows: those screenshots are sent nowhere. A screenshot read by an AI model goes only to the
+- The built-in reading of Prime parts works on your computer (the built-in recogniser and the text
+  recognition of Windows): those screenshots are sent nowhere. The usage data collection that ONNX
+  Runtime has is switched off by the app. A screenshot read by an AI model goes only to the
   service you connected yourself.
 - When Claude Code or Codex reads a screenshot it runs in a restricted mode: it can only look at
   the pictures in a temporary folder, cannot run commands and cannot reach other files.
@@ -237,4 +242,6 @@ are welcome. `python tools/i18n_keys.py` shows missing or broken entries.
 ## License
 
 [MIT](LICENSE). The exe also contains Python and a few libraries under their own licenses; their
-texts are packed into it and shown in the app: *Settings → Licenses*.
+texts are packed into it and shown in the app: *Settings → Licenses*. The PaddleOCR model in
+`primesets/models` is fine-tuned on the game's item captions and stays under its Apache 2.0 license;
+what was changed and where the original is — in `SOURCE.txt` beside it (with `LICENSE.txt`).

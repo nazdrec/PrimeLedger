@@ -1,8 +1,9 @@
 """Reading the user's screenshots of prime parts.
 
 Who reads is the user's choice in the settings (localread.chosen):
-  * the built-in reading (localread.py) -- plain code and the letter recogniser of Windows, no
-    neural network, nothing leaves the computer; it reads the inventory tiles and nothing else;
+  * the built-in reading (localread.py) -- plain code with the line recogniser packed into the
+    program (ppocr.py, PaddleOCR) and the letter recogniser of Windows, no connection to any model
+    service, nothing leaves the computer; it reads the inventory tiles and nothing else;
   * a connection from providers/: a command-line program under the user's own subscription login
     (Claude Code, Codex) or a web API called with the user's own key.  Each call gets one
     screenshot (cut into tiles).

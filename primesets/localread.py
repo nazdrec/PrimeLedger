@@ -1,12 +1,17 @@
-"""Reading the inventory tiles with plain code: no neural network, nothing leaves the computer.
+"""Reading the inventory tiles with the program itself: no AI service, nothing leaves the computer.
 
 What it reads is one screen, «Инвентарь → Продать»: a grid of tiles, under every picture a caption
 in the game's own font, in the corner a tick in a circle with a number after it.  How:
 
   1. continuity.grid finds where the tiles stand;
-  2. a caption is cleaned by the colour of its letters (found on the screenshot itself), cut into
-     its lines, and the lines of one tile are laid out as one row of a plain white page;
-  3. the page is read by the letter recogniser that is a part of Windows (winocr.py);
+  2. a caption is cleaned by the colour of its letters (found on the screenshot itself) and cut
+     into its lines;
+  3. the lines are read by a letter recogniser:
+     - the one packed into the program (ppocr.py: the PaddleOCR text-line model, for the Russian
+       client) reads every line on its own, with only the letters the catalogue's names use;
+     - the one that is a part of Windows (winocr.py) gets the lines laid out on a plain white
+       page -- it reads the other game languages, and for the Russian client it is the second
+       opinion on the captions the packed one left in doubt;
   4. every word that came back is pulled to the nearest word of the catalogue, and only an exact
      catalogue name is accepted -- a letter recogniser returns letters, not a caption that is
      "usually right as a whole", so no word is guessed from the others;
@@ -14,24 +19,27 @@ in the game's own font, in the corner a tick in a circle with a number after it.
      it) and every digit is compared with the ten digit shapes (digitshapes.py).
 
 Whatever was not read cleanly is not guessed: the tile goes to the review step with a `doubt`
-mark, where the user sees it next to its picture.  The one mistake the recogniser makes on clean
-pictures is silence -- a whole word dropped, most often «Чертёж:» at the start of a row -- so
-after the reading every row is checked: is all its ink covered by the words that came back?
+mark, where the user sees it next to its picture.  The worst mistake a recogniser makes on clean
+pictures is silence -- a whole word dropped, «Чертёж:» at the start of a caption above all -- so
+after the reading every line is checked: is all its ink covered by the words that came back?
 
-Measured on the author's screenshots (Russian client, 2560x1440, 4404 tiles of twelve batches):
-see the tests and the project notes.  Other screen sizes, interface themes and game languages go
-through the same steps but were not measured on real screenshots: more tiles may ask for a look.
+Measured on real screenshots of the Russian client (the author's twelve batches at 2560x1440 and a
+friend's screenshots at 1920x1080, copies at other sizes): see the tests and the project notes.
+Other interface themes and game languages go through the same steps but were not measured on real
+screenshots: more tiles may ask for a look.
 """
 from __future__ import annotations
 
 import difflib
 import logging
+import os
+import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
-from . import continuity, digitshapes, settings, shots, winocr
+from . import continuity, digitshapes, ppocr, settings, shots, winocr
 from .i18n import tr
 from .matching import BLUEPRINT_TOKENS, PRIME_TOKENS, Matcher, normalize
 from .providers import ProviderError
@@ -63,6 +71,19 @@ UNREAD = 40                 # this many columns of a row's ink covered by no wor
 # what it drops from a caption drawn as one row it reads when the lines stand one under another as
 # on the tile, and the other way round.  (how the caption is drawn, how much larger than the first time)
 ATTEMPTS = (("row", 1.0), ("block", 1.0), ("row", 1.25), ("block", 1.3), ("row", 0.85))
+# The packed recogniser reads every line of a caption on its own; a line it did not read cleanly is
+# read again drawn at another size (how much larger than the first time).
+LINE_ATTEMPTS = (1.0, 1.25, 1.3, 0.85)
+# It reads small letters well but now and then runs two words together («ЛавосПрайм»): every word of
+# a caption starts with a capital letter, so a capital after a small letter starts a new word.
+GLUED = re.compile(r"(?<=[a-zа-яёß-ÿ])(?=[A-ZА-ЯЁÀ-Þ])")
+# Who reads, for measuring (the program never sets it): "paddle" -- only the packed recogniser,
+# "windows" -- only the one of Windows; unset -- the packed one, with Windows as the second opinion.
+ENGINE_ENV = "PRIMESETS_OCR"
+
+
+def _engine_mode() -> str:
+    return (os.environ.get(ENGINE_ENV) or "").strip().lower()
 ROW_WHOLE = 0.93            # a row is whole when this share of the tile's height is visible
 CUT_ROW_MIN = 0.50          # the top row cut by the edge of the list is read when at least this much of it is seen
 # A place of the grid with no tile in it (after the last part of the list) is smooth: the brightness of
@@ -74,6 +95,11 @@ SNAP_LEAD = 0.07            # ...if no other catalogue word is nearly as close
 MERGED = 0.84               # two or three pieces glued together must be closer than that
 SURE = 0.80                 # a name with a word pulled from further away than this is shown to the user
 MAX_RANK = 40
+# Every line of a caption stands in the middle of its tile.  The words read on a line of the friend's 1920x1080
+# screenshots stood within 0.027 of the tile from it (1426 lines); a lost «Чертёж:» would move them 0.13 off,
+# a lost word of three letters about 0.09.  Ink beside words that stand in the middle is the item's picture.
+CENTRE_SLACK = 0.035
+SIDE_INK = 0.03             # less ink than this share of the tile beside a line is a speck, not a lost word
 
 RING_WIDTH = (0.085, 0.14)  # the circle with the tick, as a share of the tile
 RING_SHAPE = (0.85, 1.18)   # its width to its height
@@ -112,23 +138,26 @@ def status(force: bool = False) -> Dict[str, Any]:
         if not force and fresh and _status_cache["key"] == lang and _status_cache["value"] is not None:
             return dict(_status_cache["value"])
     st: Dict[str, Any] = {"id": ID, "kind": "local", "ready": False, "reason": "", "error": "", "model": "",
-                          "models": [], "pillow": shots.have_pillow(), "language": lang, "installed": [], "tag": ""}
-    if not winocr.WINDOWS:
-        st["reason"] = "no_ocr"
-    elif not st["pillow"]:
+                          "models": [], "pillow": shots.have_pillow(), "language": lang, "installed": [], "tag": "",
+                          "engine": "", "packed": False}
+    mode = _engine_mode()
+    if not st["pillow"]:
         st["reason"] = "no_pillow"
+    elif lang not in LANGS:
+        st["reason"] = "unsupported"
     else:
-        st["installed"] = winocr.languages()
-        if not st["installed"]:
+        st["packed"] = mode != "windows" and ppocr.available(lang)
+        if winocr.WINDOWS and mode != "paddle":
+            st["installed"] = winocr.languages()
+            st["tag"] = winocr.pick(lang, st["installed"]) or "" if st["installed"] else ""
+        if st["packed"]:
+            st["ready"], st["engine"] = True, "paddle"
+        elif st["tag"]:
+            st["ready"], st["engine"] = True, "windows"
+        elif not st["installed"]:
             st["reason"] = "no_ocr"
-        elif lang not in LANGS:
-            st["reason"] = "unsupported"
         else:
-            st["tag"] = winocr.pick(lang, st["installed"]) or ""
-            if st["tag"]:
-                st["ready"] = True
-            else:
-                st["reason"] = "no_language"
+            st["reason"] = "no_language"
     with _status_lock:
         _status_cache.update({"at": time.monotonic(), "key": lang, "value": dict(st)})
     return st
@@ -178,6 +207,30 @@ class Captions:
         self.titles = {slug: st.get("title_game") or st.get("title") or "" for slug, st in catalog["sets"].items()}
         self._memo: Dict[str, Tuple[Optional[str], float]] = {}
         self._lock = threading.Lock()
+        self._lines: Dict[str, Any] = {}
+
+    def alphabet(self) -> Set[str]:
+        """The letters the names of the catalogue are written with (both cases), the digits and the signs of a caption.
+
+        A Russian client writes its captions in Russian letters only: Latin ones are left out, so that the
+        packed recogniser never answers with a Latin twin of a Russian letter.
+        """
+        seen: Set[str] = set()
+        for part in self.matcher.parts.values():
+            seen.update(part.get("game") or part.get("name") or "")
+        for title in self.titles.values():
+            seen.update(title)
+        letters = {ch for ch in seen if ch.isalpha()}
+        if self.cyrillic:
+            letters = {ch for ch in letters if not ("a" <= ch.lower() <= "z")}
+        return {c for ch in letters for c in (ch.lower(), ch.upper())} | set("0123456789:-[]()&.,'")
+
+    def line_reader(self, lang: str) -> Any:
+        """The packed recogniser for this catalogue (made once): ppocr.Reader."""
+        with self._lock:
+            if lang not in self._lines:
+                self._lines[lang] = ppocr.Reader(lang, self.alphabet())
+            return self._lines[lang]
 
     def snap(self, token: str) -> Tuple[Optional[str], float]:
         """The catalogue word this token stands for and how close it is; (None, best) when unsure."""
@@ -203,6 +256,15 @@ class Captions:
         with self._lock:
             self._memo[token] = out
         return out
+
+    def is_word(self, token: str) -> bool:
+        """Does a token the recogniser printed hold a word of the catalogue (and is not a scrap of the picture)?"""
+        return any(self.snap(piece)[0] for piece in normalize(token).split())
+
+    def is_blueprint(self, token: str) -> bool:
+        """Does a token the recogniser printed start with the word «blueprint»?"""
+        pieces = normalize(token).split()
+        return bool(pieces) and self.snap(pieces[0])[0] in BLUEPRINT_TOKENS
 
     def caption(self, slug: str, blueprint: bool, lead: bool) -> str:
         """The caption of a part that was read for sure, spelled as the catalogue spells its words.
@@ -401,7 +463,6 @@ def _caption_lines(mask: Any, tile: int) -> List[Tuple[int, int, int, int]]:
     band too tall for one line is cut at the thinnest row near every pitch; a band that is not
     centred like a caption line, or stands too far above the caption, ends the search.
     """
-    from PIL import Image
     w, h = mask.size
     pitch = LINE_PITCH * tile
     rows = _profile(mask, False)
@@ -449,8 +510,8 @@ def _caption_lines(mask: Any, tile: int) -> List[Tuple[int, int, int, int]]:
         if not cols:
             continue
         xa, xb = max(cols, key=lambda c: c[1] - c[0])
-        fill = sum(mask.crop((xa, a, xb, b)).point(_HARD).resize((1, 1), Image.BOX).tobytes()) / 255
-        if xb - xa < 0.08 * tile or abs((xa + xb) / 2 - w / 2) > 0.1 * tile or not (0.10 <= fill <= 0.45):
+        lettered = any(0.10 <= fill <= 0.45 for fill in (_fill(mask, (xa, a, xb, b), False), _fill(mask, (xa, a, xb, b), True)))
+        if xb - xa < 0.08 * tile or abs((xa + xb) / 2 - w / 2) > 0.1 * tile or not lettered:
             if lines:
                 break
             continue
@@ -464,6 +525,25 @@ def _caption_lines(mask: Any, tile: int) -> List[Tuple[int, int, int, int]]:
         if len(lines) == MAX_LINES:
             break
     return lines
+
+
+def _fill(mask: Any, box: Tuple[int, int, int, int], body: bool) -> float:
+    """How much of a line's box is ink (0.10-0.45 for letters).
+
+    body: count only the dense middle of the line.  The nearly empty rows over and under it -- the tails
+    of the letters of the line above, specks of the picture taken for the dots of «ё» -- thin the letters
+    out (at 1080 lines «Прайм» under «Чертёж: Оберон» came to 0.09 with them); without them a short line
+    of small letters comes out denser than in its whole box («Приёмник» at 720 lines: 0.45).
+    """
+    from PIL import Image
+    xa, a, xb, b = box
+    if body:
+        rows = _profile(mask.crop(box), False)
+        top = max(rows) or 1
+        dense = [i for i, v in enumerate(rows) if v >= 0.35 * top]
+        if dense:
+            a, b = a + dense[0], a + dense[-1] + 1
+    return sum(mask.crop((xa, a, xb, b)).point(_HARD).resize((1, 1), Image.BOX).tobytes()) / 255
 
 
 def _baseline(mask: Any, box: Tuple[int, int, int, int]) -> int:
@@ -507,13 +587,18 @@ def _as_row(mask: Any, found: List[Tuple[int, int, int, int]], tile: int) -> Tup
     return row, [(0, 0, row.size[0], row.size[1])]
 
 
+def _block_left(found: List[Tuple[int, int, int, int]]) -> int:
+    """Where the picture of _as_block starts in the mask."""
+    return max(0, min(xa for xa, _a, _xb, _b in found) - 2)
+
+
 def _as_block(mask: Any, found: List[Tuple[int, int, int, int]]) -> Tuple[Any, List[Tuple[int, int, int, int]]]:
     """The lines of one caption as they stand on the tile, one under another, and nothing but them.
 
     -> (the picture, the boxes of its lines of text inside it, top to bottom).
     """
     from PIL import Image
-    left = max(0, min(xa for xa, _a, _xb, _b in found) - 2)
+    left = _block_left(found)
     right = min(mask.size[0], max(xb for _xa, _a, xb, _b in found) + 2)
     top, bottom = found[0][1], found[-1][3]
     block = Image.new("L", (right - left, bottom - top), 255)
@@ -652,14 +737,66 @@ def read_number(corner: Any, tile: int) -> Tuple[Optional[int], bool]:
 
 
 # --------------------------------------------------------------------------- one screenshot
-def _unread(columns: List[int], words: List[winocr.Word], x0: int) -> int:
-    """How many columns of a row's ink no returned word covers."""
+def _uncovered(columns: List[int], words: List[winocr.Word], x0: int) -> List[int]:
+    """The columns of a row's ink (counted from x0) that no returned word covers."""
     covered = bytearray(len(columns))
     for _text, x, _y, w, _h in words:
         a, b = max(0, int(x) - x0 - WORD_PAD), min(len(covered), int(x + w) - x0 + WORD_PAD)
         for i in range(a, b):
             covered[i] = 1
-    return sum(1 for i, v in enumerate(columns) if v and not covered[i])
+    return [i for i, v in enumerate(columns) if v and not covered[i]]
+
+
+def _unread(columns: List[int], words: List[winocr.Word], x0: int) -> int:
+    """How many columns of a row's ink no returned word covers."""
+    return len(_uncovered(columns, words, x0))
+
+
+def _centred(words: List[winocr.Word], columns: List[int], x0: int, middle: float, tile: float,
+             captions: "Captions") -> Optional[Tuple[List[winocr.Word], int]]:
+    """A line whose words stand in the middle of the tile: -> (its words without the scraps beside them, its unread ink).
+
+    A caption's line is centred on its tile, so words of the catalogue that stand in the middle have
+    lost nothing at their ends: a lost word would have moved them off.  Ink beside them on one side is
+    the item's picture, and the scraps the recogniser printed there (a letter or two) go with it.  None
+    when that cannot be said: no word of the catalogue on the line, words off the middle, or ink on
+    both sides (two lost words could balance each other).  `x0`, `middle`, `tile` -- in the line's pixels.
+    """
+    real = [w for w in words if captions.is_word(w[0])]
+    if not real:
+        return None
+    a, b = min(w[1] for w in real), max(w[1] + w[3] for w in real)
+    if abs((a + b) / 2 - middle) > CENTRE_SLACK * tile:
+        return None
+    kept = [w for w in words
+            if w in real or a <= w[1] + w[3] / 2 <= b or sum(ch.isalnum() for ch in w[0]) > 2]
+    left = right = inside = 0
+    for i in _uncovered(columns, kept, x0):
+        if x0 + i < a - WORD_PAD:
+            left += 1
+        elif x0 + i >= b + WORD_PAD:
+            right += 1
+        else:
+            inside += 1
+    speck = max(2, SIDE_INK * tile)
+    if left > speck and right > speck:
+        return None
+    return kept, inside
+
+
+def _picture_above(rows: List[List[Any]], captions: "Captions") -> None:
+    """Lines above a caption that starts with the word «blueprint» are the item's picture: nothing of it stands there.
+
+    rows: [words, unread] of every line, top to bottom; changed in place.  The Russian caption of a
+    blueprint begins with «Чертёж:», so above that word no letter of the caption can be.
+    """
+    first = next((n for n, (words, _unread) in enumerate(rows) if any(captions.is_word(w[0]) for w in words)), None)
+    if not first:
+        return
+    lead = next(w for w in rows[first][0] if captions.is_word(w[0]))
+    if rows[first][0][0] is lead and captions.is_blueprint(lead[0]):
+        for n in range(first):
+            rows[n] = [[], 0]
 
 
 def _read_pieces(pieces: List[Tuple[Any, List[Tuple[int, int, int, int]]]], scale: float, tag: str,
@@ -719,6 +856,55 @@ def _read_pieces(pieces: List[Tuple[Any, List[Tuple[int, int, int, int]]]], scal
     return out
 
 
+def _read_lines(pieces: List[Tuple[Any, List[Tuple[int, int, int, int]]]], scale: float, reader: Any,
+                tile: int, middles: Optional[List[float]] = None,
+                captions: Optional["Captions"] = None) -> List[Tuple[str, int]]:
+    """The text of every caption and how much of its ink stayed unread, read by the packed recogniser line by line.
+
+    A piece is a caption's picture with the boxes of its lines (the lines as they stand on the tile).
+    A line in which the recogniser saw no letter at all and whose ink does not look like letters on a
+    line is a piece of the item's picture above the caption: its ink is not counted as unread.  With
+    the middles of the tiles in the pictures and the catalogue, the item's picture is told from lost
+    words by two more rules (_centred, _picture_above).
+    """
+    from PIL import Image
+    out: List[Tuple[str, int]] = []
+    for n, (picture, lines) in enumerate(pieces):
+        size = (max(1, round(picture.size[0] * scale)), max(1, round(picture.size[1] * scale)))
+        kx, ky = size[0] / picture.size[0], size[1] / picture.size[1]
+        big = picture.resize(size, Image.LANCZOS)
+        rows: List[List[Any]] = []
+        for x, y, w, h in lines:
+            box = (round(x * kx), round(y * ky), max(1, round(w * kx)), max(1, round(h * ky)))
+            crop = big.crop((box[0], box[1], box[0] + box[2], box[1] + box[3]))
+            try:
+                found = ppocr.words(reader.read(crop))
+            except ppocr.OcrError as exc:
+                raise LocalError(tr("Встроенный распознаватель текста не сработал: {0}", str(exc)), "failed")
+            boxed: List[winocr.Word] = [(word, box[0] + a, box[1], b - a, box[3]) for word, a, b in found]
+            columns = _profile(crop, True)
+            missed = _unread(columns, boxed, box[0])
+            if not boxed and _letters(crop, (0, 0, crop.size[0], crop.size[1]), tile * kx) < 3:  # type: ignore[arg-type]
+                missed = 0
+            elif middles is not None and captions is not None:
+                settled = _centred(boxed, columns, box[0], middles[n] * kx, tile * kx, captions)
+                if settled is not None:
+                    boxed, missed = settled
+            rows.append([boxed, missed])
+        if captions is not None:
+            _picture_above(rows, captions)
+        text = [word[0] for words, _missed in rows for word in words]
+        out.append((GLUED.sub(" ", " ".join(text)), sum(missed for _words, missed in rows)))
+    return out
+
+
+def _agrees(first: Dict[str, Any], second: Dict[str, Any]) -> bool:
+    """Does the second opinion name the same thing the first reading took the caption for (if it took it for anything)?"""
+    if first["kind"] in ("part", "item") and first["slug"]:
+        return second["slug"] == first["slug"] and second["kind"] == first["kind"] and second["blueprint"] == first["blueprint"]
+    return True
+
+
 def _clean(got: Dict[str, Any], text: str, gap: bool) -> bool:
     """Was a caption read so that nothing about it has to be asked?"""
     if gap:
@@ -728,13 +914,28 @@ def _clean(got: Dict[str, Any], text: str, gap: bool) -> bool:
     return got["kind"] == "other" and bool(text.strip())
 
 
-def read_shot(path: Path, captions: Captions, tag: str, debug: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+def read_shot(path: Path, captions: Captions, tag: str, debug: Optional[List[Dict[str, Any]]] = None,
+              lines: Any = "auto") -> Dict[str, Any]:
     """Read one screenshot of the inventory: -> {"screen", "items", "notes", "seconds"} like a model's answer.
 
     Every item also says where its tile stands (`row`, `col` -- exact here, the grid is measured), which
     part the reader took it for (`guess`, a slug) and whether the user should look at it (`doubt`:
     "caption", "count" or "caption+count").
+
+    `tag`: the language of the Windows recogniser ("" -- not used); `lines`: the packed recogniser
+    (ppocr.Reader), None -- not used, "auto" -- the one for the catalogue's letters where it can work.
     """
+    if lines == "auto":
+        lines = None
+        if _engine_mode() != "windows" and captions.cyrillic and ppocr.available("ru"):
+            try:
+                lines = captions.line_reader("ru")
+            except ppocr.OcrError as exc:
+                log.warning("the packed recogniser is not used: %s", exc)
+        if _engine_mode() == "paddle":
+            tag = ""
+    if lines is None and not tag:
+        raise not_ready({"reason": "no_ocr"})
     from PIL import Image, ImageStat
     started = time.time()
     grid = continuity.grid(path) if continuity.available() else None
@@ -768,7 +969,9 @@ def read_shot(path: Path, captions: Captions, tag: str, debug: Optional[List[Dic
             found = _caption_lines(mask, tile)
             if found:
                 entry["piece"] = len(pieces)
-                pieces.append({"row": _as_row(mask, found, tile), "block": _as_block(mask, found)})
+                pieces.append({"row": _as_row(mask, found, tile), "block": _as_block(mask, found),
+                               # the middle of the tile in the picture of the block
+                               "middle": (x0 + x1) / 2 - max(0, x0 - 8) - _block_left(found)})
             if not top_cut:
                 corner = im.crop((x0, y0, x0 + int(tile * 0.55), min(y1, y0 + int(tile * 0.24))))
                 entry["number"], entry["number_unsure"] = read_number(_ink(corner, colour, dist), tile)
@@ -797,16 +1000,35 @@ def read_shot(path: Path, captions: Captions, tag: str, debug: Optional[List[Dic
     readings: List[Dict[str, Any]] = [captions.read("")] * len(pieces)
     gaps = [False] * len(pieces)
     tries = [0] * len(pieces)
-    for turn, (shape, factor) in enumerate(ATTEMPTS):
-        again = [i for i in range(len(pieces)) if turn == 0
-                 or (not _clean(readings[i], texts[i][0], gaps[i]) and (texts[i][0].strip() or gaps[i]))]
-        if not again:
-            break
-        for i, (text, unread) in zip(again, _read_pieces([pieces[i][shape] for i in again], scale * factor, tag, turn)):
-            got, gap = captions.read(text), unread > UNREAD * factor
-            tries[i] += 1
-            if turn == 0 or _clean(got, text, gap):
-                texts[i], readings[i], gaps[i] = (text, unread), got, gap
+
+    def unsettled(i: int) -> bool:
+        return not _clean(readings[i], texts[i][0], gaps[i]) and bool(texts[i][0].strip() or gaps[i])
+
+    if lines is not None:
+        for turn, factor in enumerate(LINE_ATTEMPTS):
+            again = list(range(len(pieces))) if turn == 0 else [i for i in range(len(pieces)) if unsettled(i)]
+            if not again:
+                break
+            for i, (text, unread) in zip(again, _read_lines([pieces[i]["block"] for i in again], scale * factor, lines, tile,
+                                                            [pieces[i]["middle"] for i in again], captions)):
+                got, gap = captions.read(text), unread > UNREAD * factor
+                tries[i] += 1
+                if turn == 0 or _clean(got, text, gap):
+                    texts[i], readings[i], gaps[i] = (text, unread), got, gap
+    if tag:
+        # Alone, the recogniser of Windows reads everything; after the packed one it is the second opinion on the
+        # captions left in doubt, and its reading is taken only when it is clean and names what the first did.
+        first = lines is None
+        for turn, (shape, factor) in enumerate(ATTEMPTS):
+            again = (list(range(len(pieces))) if first and turn == 0
+                     else [i for i in range(len(pieces)) if unsettled(i)])
+            if not again:
+                break
+            for i, (text, unread) in zip(again, _read_pieces([pieces[i][shape] for i in again], scale * factor, tag, turn)):
+                got, gap = captions.read(text), unread > UNREAD * factor
+                tries[i] += 1
+                if (first and turn == 0) or (_clean(got, text, gap) and (first or _agrees(readings[i], got))):
+                    texts[i], readings[i], gaps[i] = (text, unread), got, gap
     # In the list of prime parts every tile is a part: a caption that looks like nothing of the catalogue
     # among captions that are parts is a caption that was read wrongly, not a foreign item.
     parts_seen = sum(1 for got in readings if got["kind"] in ("part", "unknown"))
@@ -870,6 +1092,14 @@ class Reader:
             raise not_ready(st)
         self.tag = st["tag"]
         self.captions = Captions(catalog)
+        self.lines: Any = None
+        if st["engine"] == "paddle":
+            try:
+                self.lines = self.captions.line_reader(st["language"])
+            except ppocr.OcrError as exc:
+                if not self.tag:
+                    raise LocalError(tr("Встроенный распознаватель текста не сработал: {0}", str(exc)), "no_ocr")
+                log.warning("the packed recogniser is not used, Windows reads alone: %s", exc)
 
     def read(self, path: Path) -> Dict[str, Any]:
-        return read_shot(path, self.captions, self.tag)
+        return read_shot(path, self.captions, self.tag, lines=self.lines)

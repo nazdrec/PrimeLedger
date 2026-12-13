@@ -18,11 +18,12 @@ from unittest import mock
 import test_core  # noqa: F401  (first: it points the app at throw-away folders)
 from test_core import make_catalog
 
-from primesets import (continuity, digitshapes, inventory, localread, mastery, recognize, server, settings,  # noqa: E402
-                       shots, winocr)
+from primesets import (continuity, digitshapes, inventory, localread, mastery, ppocr, recognize, server,  # noqa: E402
+                       settings, shots, winocr)
 from primesets.matching import Matcher  # noqa: E402
 
 RUSSIAN = winocr.pick("ru") if shots.have_pillow() else None        # the tag of the Russian recogniser, if Windows has one
+PACKED = shots.have_pillow() and ppocr.available("ru")              # the recogniser packed into the program can run here
 
 
 def clean():
@@ -206,9 +207,15 @@ def drawn_grid(rows):
             "rows": [(TOP + r * STEP_Y, TOP + r * STEP_Y + TILE) for r in range(rows)], "size": (2560, 1440)}
 
 
-@unittest.skipUnless(RUSSIAN, "needs Pillow and the Russian text recogniser of Windows")
-class DrawnScreen(unittest.TestCase):
-    """The whole reading of one screen.  The place of the tiles is given: finding it is continuity.py's job."""
+class DrawnScreen:
+    """The whole reading of one screen.  The place of the tiles is given: finding it is continuity.py's job.
+
+    Run twice (the classes below): by the recogniser packed into the program and by the one of Windows.
+    """
+
+    @classmethod
+    def read(cls, path, captions):
+        raise NotImplementedError
 
     WANT = {    # (row, column): (caption, number in the corner, the part it is, is the word «Чертёж» there)
         (1, 1): ("Чертёж: Мираж Прайм", None, "mirage_prime_blueprint", True),
@@ -239,7 +246,7 @@ class DrawnScreen(unittest.TestCase):
         draw_sell_screen(rows).save(cls.path)
         cls.cat = make_catalog()
         with mock.patch.object(continuity, "grid", return_value=drawn_grid(3)):
-            cls.answer = localread.read_shot(cls.path, localread.Captions(cls.cat), RUSSIAN)
+            cls.answer = cls.read(cls.path, localread.Captions(cls.cat))
         cls.items = {(it["row"], it["col"]): it for it in cls.answer["items"]}
 
     @classmethod
@@ -288,7 +295,7 @@ class DrawnScreen(unittest.TestCase):
         plain = Path(self.tmp.name) / "plain.png"
         Image.new("RGB", (1280, 720), (20, 20, 20)).save(plain)
         with self.assertRaises(localread.LocalError) as caught:
-            localread.read_shot(plain, localread.Captions(self.cat), RUSSIAN)
+            self.read(plain, localread.Captions(self.cat))
         self.assertEqual(caught.exception.code, "not_grid")
 
     def test_a_tile_whose_caption_was_not_found_is_shown_to_the_user(self):
@@ -299,10 +306,167 @@ class DrawnScreen(unittest.TestCase):
         path = Path(self.tmp.name) / "wiped.png"
         img.save(path)
         with mock.patch.object(continuity, "grid", return_value=drawn_grid(1)):
-            answer = localread.read_shot(path, localread.Captions(self.cat), RUSSIAN)
+            answer = self.read(path, localread.Captions(self.cat))
         items = {(it["row"], it["col"]): it for it in answer["items"]}
         self.assertEqual(sorted(items), [(1, 1), (1, 2), (1, 3)])
         self.assertEqual((items[(1, 2)]["guess"], items[(1, 2)]["doubt"]), (None, "caption"))
+
+
+@unittest.skipUnless(PACKED, "needs Pillow and the packed recogniser (onnxruntime)")
+class DrawnScreenPacked(DrawnScreen, unittest.TestCase):
+    @classmethod
+    def read(cls, path, captions):
+        return localread.read_shot(path, captions, "", lines=captions.line_reader("ru"))
+
+
+@unittest.skipUnless(RUSSIAN, "needs Pillow and the Russian text recogniser of Windows")
+class DrawnScreenWindows(DrawnScreen, unittest.TestCase):
+    @classmethod
+    def read(cls, path, captions):
+        return localread.read_shot(path, captions, RUSSIAN, lines=None)
+
+
+# --------------------------------------------------------------------------- the recogniser packed into the program
+class PackedRecogniser(unittest.TestCase):
+    def test_the_letters_of_the_model_are_read_from_its_own_file(self):
+        yml = "\n".join(["PostProcess:", "  name: CTCLabelDecode", "  character_dict:", "  - '!'", "  - ''''", "  - $",
+                         "  - \\", "  - а", "  - Ё", "Other: 1"])
+        self.assertEqual(ppocr.read_dictionary(yml), ["!", "'", "$", "\\", "а", "Ё"])
+
+    @unittest.skipUnless(ppocr.model_dir("ru"), "the model is not in primesets/models")
+    def test_the_packed_model_is_complete(self):
+        folder = ppocr.model_dir("ru")
+        letters = ppocr.read_dictionary((folder / "inference.yml").read_text(encoding="utf-8"))
+        self.assertGreater(len(letters), 100)
+        self.assertTrue({"Ч", "ё", "й", "Ъ", ":", "1"} <= set(letters))
+        self.assertTrue((folder / "LICENSE.txt").is_file() and (folder / "SOURCE.txt").is_file())
+        self.assertIsNone(ppocr.model_dir("de"))            # only the Russian client has a packed model
+
+    def test_greedy_decoding_drops_blanks_repeats_and_letters_that_are_not_allowed(self):
+        # classes: 0 blank, 1 «a» (Latin), 2 «а», 3 «б», 4 space; steps: a а _ а а _ б  б (space) б
+        rows = [[0, .9, .1, 0, 0], [0, .2, .8, 0, 0], [.9, 0, .1, 0, 0], [0, 0, .7, .3, 0], [0, 0, .6, .4, 0],
+                [.8, .1, .1, 0, 0], [0, 0, 0, 1, 0], [0, 0, 0, .9, .1], [0, 0, 0, 0, 1], [0, 0, 0, 1, 0]]
+        flat = [v for row in rows for v in row]
+        self.assertEqual([k for k, _t, _p in ppocr.decode(flat, 10, 5, [0, 1, 2, 3, 4])], [1, 2, 2, 3, 4, 3])
+        got = ppocr.decode(flat, 10, 5, [0, 2, 3, 4])       # the Latin twin is not a letter of the caption
+        self.assertEqual([(k, t) for k, t, _p in got], [(2, 0), (2, 3), (3, 6), (4, 8), (3, 9)])
+        self.assertAlmostEqual(got[0][2], 0.1, places=5)
+
+    def test_words_are_cut_at_the_spaces_with_their_places(self):
+        chars = [("Ч", 0, 10, 1), ("е", 10, 20, 1), (":", 20, 25, 1), (" ", 25, 30, 1), ("А", 40, 50, 1), (" ", 50, 60, 1)]
+        self.assertEqual(ppocr.words(chars), [("Че:", 0, 25), ("А", 40, 50)])
+
+    def test_a_russian_catalogue_allows_russian_letters_only(self):
+        alphabet = localread.Captions(make_catalog()).alphabet()
+        self.assertTrue({"М", "м", "Ч", "ё", "Ё", ":", "7"} <= alphabet)
+        self.assertFalse({ch for ch in alphabet if "a" <= ch.lower() <= "z"})
+
+    def test_words_run_together_are_parted_at_the_capital_letter(self):
+        self.assertEqual(localread.GLUED.sub(" ", "Чертёж: ЛавосПрайм:Нейрооптика"), "Чертёж: Лавос Прайм:Нейрооптика")
+        self.assertEqual(localread.GLUED.sub(" ", "Чертёж: Мираж Прайм"), "Чертёж: Мираж Прайм")
+
+    def test_the_second_opinion_is_taken_only_when_it_names_the_same_part(self):
+        cap = localread.Captions(make_catalog())
+        first = cap.read("Чертёж: Мираж Прайм: Систем")              # the first reading took it for this part
+        self.assertTrue(localread._agrees(first, cap.read("Чертёж: Мираж Прайм: Система")))
+        self.assertFalse(localread._agrees(first, cap.read("Мираж Прайм: Система")))           # the word lost
+        self.assertFalse(localread._agrees(first, cap.read("Чертёж: Мираж Прайм: Каркас")))    # another part
+        self.assertTrue(localread._agrees(cap.read("щзх"), cap.read("Васто Прайм: Ствол")))     # the first took it for nothing
+
+    def test_without_the_runtime_the_packed_recogniser_is_simply_not_there(self):
+        with mock.patch.object(ppocr, "_runtime", None), mock.patch.object(ppocr, "_runtime_error", None), \
+                mock.patch.dict(os.environ, {"PRIMESETS_ORT_DLL": str(Path(tempfile.gettempdir()) / "no-such.dll")}):
+            self.assertFalse(ppocr.available("ru"))
+            with self.assertRaises(ppocr.OcrError) as caught:
+                ppocr.runtime()
+            self.assertEqual(caught.exception.code, "unavailable")
+
+    @unittest.skipUnless(PACKED, "needs Pillow and the packed recogniser (onnxruntime)")
+    def test_a_line_of_a_caption_is_read(self):
+        from PIL import Image, ImageDraw, ImageFont
+        font = ImageFont.truetype("arial.ttf", 30)
+        line = Image.new("L", (360, 40), 255)
+        ImageDraw.Draw(line).text((4, 32), "Чертёж: Мираж Прайм", font=font, fill=0, anchor="ls")
+        reader = localread.Captions(make_catalog()).line_reader("ru")
+        got = ppocr.words(reader.read(line))
+        self.assertEqual([w for w, _a, _b in got], ["Чертёж:", "Мираж", "Прайм"])
+        self.assertTrue(all(0 <= a < b <= 360 for _w, a, b in got))
+        self.assertTrue(got[0][2] < got[1][1] and got[1][2] < got[2][1])     # the words stand in order, apart
+
+
+# --------------------------------------------------------------------------- the item's picture on a caption
+def ink(*spans, width=200):
+    """The columns of a line's ink: 1 in the spans (from, to)."""
+    return [1 if any(a <= x < b for a, b in spans) else 0 for x in range(width)]
+
+
+def word(text, a, b):
+    return (text, a, 0, b - a, 20)
+
+
+class PictureOnCaption(unittest.TestCase):
+    """The item's picture on a caption is told from a lost word (_centred, _picture_above, _fill): a line of 200
+    pixels, the middle of the tile at 100, the tile 200 wide."""
+
+    def setUp(self):
+        self.cap = localread.Captions(make_catalog())
+
+    def centred(self, words, columns):
+        return localread._centred(words, columns, 0, 100, 200, self.cap)
+
+    def test_ink_beside_words_in_the_middle_is_the_picture(self):
+        words = [word("м", 10, 18), word("Мираж", 50, 95), word("Прайм", 105, 150)]
+        got = self.centred(words, ink((10, 18), (50, 95), (105, 150)))
+        self.assertEqual(got, ([words[1], words[2]], 0))            # the scrap goes, nothing is unread
+
+    def test_words_moved_off_the_middle_have_lost_a_word(self):
+        # «Чертёж:» at 50-95 was not read: «Прайм» alone stands off the middle
+        self.assertIsNone(self.centred([word("Прайм", 105, 150)], ink((50, 95), (105, 150))))
+
+    def test_ink_on_both_sides_is_not_explained_away(self):
+        words = [word("Мираж", 55, 95), word("Прайм", 105, 145)]
+        self.assertIsNone(self.centred(words, ink((10, 30), (55, 95), (105, 145), (170, 190))))
+        # a speck on one side does not count as ink there
+        self.assertEqual(self.centred(words, ink((10, 30), (55, 95), (105, 145), (170, 172)))[1], 0)
+
+    def test_a_line_without_a_word_of_the_catalogue_is_left_as_it_is(self):
+        self.assertIsNone(self.centred([word("м", 90, 110)], ink((60, 140))))
+
+    def test_a_gap_between_words_stays_unread(self):
+        words = [word("Мираж", 30, 70), word("Прайм", 130, 170)]           # something between them was not read
+        self.assertEqual(self.centred(words, ink((30, 70), (85, 115), (130, 170)))[1], 30)
+
+    def test_lines_above_a_blueprint_s_caption_are_the_picture(self):
+        rows = [[[word(".", 60, 64), word("м", 70, 78)], 150],
+                [[word("Чертёж:", 40, 100), word("Мираж", 108, 160)], 3],
+                [[word("Прайм:", 50, 100), word("Система", 108, 150)], 0]]
+        localread._picture_above(rows, self.cap)
+        self.assertEqual(rows[0], [[], 0])
+        self.assertEqual(len(rows[1][0]), 2)
+
+    def test_above_any_other_caption_a_lost_blueprint_word_may_stand(self):
+        rows = [[[word("м", 70, 78)], 150], [[word("Мираж", 50, 100), word("Прайм:", 108, 160)], 0],
+                [[word("Система", 60, 140)], 0]]
+        localread._picture_above(rows, self.cap)
+        self.assertEqual(rows[0][1], 150)
+        # a scrap before the word «Чертёж» on its own line: that line is not the caption's first for sure
+        rows = [[[word("м", 70, 78)], 150], [[word("г", 10, 20), word("Чертёж:", 40, 100), word("Мираж", 108, 160)], 9]]
+        localread._picture_above(rows, self.cap)
+        self.assertEqual(rows[0][1], 150)
+
+    @unittest.skipUnless(shots.have_pillow(), "needs Pillow")
+    def test_the_rows_over_and_under_a_line_do_not_thin_its_letters(self):
+        from PIL import Image, ImageDraw
+        mask = Image.new("L", (100, 40), 255)
+        d = ImageDraw.Draw(mask)
+        for x in range(0, 100, 4):                                  # the body of the line: half of it ink
+            d.rectangle((x, 20, x + 1, 31), fill=0)
+        for x in range(0, 100, 25):                                 # tails of the line above, specks of the picture
+            d.point((x, 2), fill=0)
+            d.point((x, 9), fill=0)
+        whole, body = localread._fill(mask, (0, 0, 100, 40), False), localread._fill(mask, (0, 0, 100, 40), True)
+        self.assertLess(whole, 0.2)
+        self.assertAlmostEqual(body, 0.5, delta=0.02)
 
 
 # --------------------------------------------------------------------------- doubtful tiles on the review step
@@ -440,7 +604,8 @@ class ReaderChoice(unittest.TestCase):
 
     def ready(self, on=True, reason="no_ocr"):
         st = {"id": "local", "kind": "local", "ready": on, "reason": "" if on else reason, "error": "", "model": "",
-              "models": [], "pillow": True, "language": "ru", "installed": ["ru"] if on else [], "tag": "ru" if on else ""}
+              "models": [], "pillow": True, "language": "ru", "installed": ["ru"] if on else [], "tag": "ru" if on else "",
+              "engine": "windows" if on else "", "packed": False}
         return mock.patch.object(localread, "status", lambda force=False: dict(st))
 
     def test_the_setting_is_kept_and_checked(self):
@@ -463,18 +628,26 @@ class ReaderChoice(unittest.TestCase):
             self.assertEqual(localread.chosen(), "local")        # chosen by the user: the dialog says why it cannot
 
     def test_the_status_names_the_reason(self):
-        with mock.patch.object(winocr, "WINDOWS", False):
-            self.assertEqual(localread.status(force=True)["reason"], "no_ocr")
+        no_packed = mock.patch.object(ppocr, "available", lambda lang: False)
+        with mock.patch.object(winocr, "WINDOWS", False), no_packed:
+            self.assertEqual(localread.status(force=True)["reason"], "no_pillow" if not shots.have_pillow() else "no_ocr")
         if not shots.have_pillow():
             return
-        with mock.patch.object(winocr, "WINDOWS", True), mock.patch.object(winocr, "languages", lambda: ["en-US"]):
+        with mock.patch.object(winocr, "WINDOWS", True), mock.patch.object(winocr, "languages", lambda: ["en-US"]), no_packed:
             settings.save({"game_language": "ru", "language": "ru"})
             self.assertEqual(localread.status(force=True)["reason"], "no_language")
             settings.save({"game_language": "en"})
             st = localread.status(force=True)
-            self.assertEqual((st["ready"], st["tag"]), (True, "en-US"))
+            self.assertEqual((st["ready"], st["tag"], st["engine"]), (True, "en-US", "windows"))
             settings.save({"game_language": "zh"})
             self.assertEqual(localread.status(force=True)["reason"], "unsupported")
+        # the packed recogniser reads the Russian client without anything of Windows; other languages still need Windows
+        with mock.patch.object(winocr, "WINDOWS", False), mock.patch.object(ppocr, "available", lambda lang: lang == "ru"):
+            settings.save({"game_language": "ru"})
+            st = localread.status(force=True)
+            self.assertEqual((st["ready"], st["engine"], st["tag"]), (True, "paddle", ""))
+            settings.save({"game_language": "en"})
+            self.assertEqual(localread.status(force=True)["reason"], "no_ocr")
         for reason in ("no_ocr", "no_language", "no_pillow", "unsupported"):
             self.assertEqual(localread.not_ready({"reason": reason}).code, reason)
 

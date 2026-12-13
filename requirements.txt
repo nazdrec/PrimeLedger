@@ -1,2 +1,4 @@
 Pillow>=10
 anthropic>=2.0
+# the built-in reader of prime-part captions (primesets/ppocr.py) uses only its onnxruntime.dll
+onnxruntime>=1.16

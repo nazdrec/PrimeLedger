@@ -1,0 +1,27 @@
+eslav_PP-OCRv5_mobile_rec -- the text-line recognition model of PaddleOCR for Russian, Ukrainian,
+Belarusian and the Latin letters, in the ONNX format, fine-tuned for PrimeLedger.
+
+Copyright (c) PaddlePaddle Authors.  Licensed under the Apache License, Version 2.0 (LICENSE.txt
+in this folder; the same text as in https://github.com/PaddlePaddle/PaddleOCR).
+
+CHANGED (13 December 2026): inference.onnx holds weights fine-tuned for PrimeLedger; the network,
+its input, its output and its letters (inference.yml) are the authors' and are not changed.
+  - Started from the authors' training weights eslav_PP-OCRv5_mobile_rec_pretrained.pdparams
+    (https://paddle-model-ecology.bj.bcebos.com/paddlex/official_pretrained_model/eslav_PP-OCRv5_mobile_rec_pretrained.pdparams,
+    SHA-256 7960917674b33127072d56e5f3e3bc9f4f819f36538d5deedeca212c96b3f45c) with the training code of
+    PaddleOCR (commit 5cf92330404ea5860077b488557bdce2268e980e) and its eslav_PP-OCRv5_mobile_rec.yml.
+  - Two epochs on lines of item captions of the game's inventory screen (Russian client), the same
+    lines resized to several screen sizes, and synthetic lines drawn with common fonts.  No pictures
+    are in this folder or anywhere in PrimeLedger.
+  - Exported with PaddleOCR's tools/export_model.py and converted by paddle2onnx 2.1.0 (opset 7).
+The authors' unchanged model is published at
+  https://huggingface.co/PaddlePaddle/eslav_PP-OCRv5_mobile_rec_onnx  (revision 9a32171fc5718746875e1a261818884517975013)
+  https://modelscope.cn/models/PaddlePaddle/eslav_PP-OCRv5_mobile_rec_onnx
+(its inference.onnx: SHA-256 b3018ef2b09a0250b6e0c8e871c927098363e5fd4df890cc68e8358eb0aaf1bd).
+
+SHA-256 of the files here:
+  inference.onnx  69f948b579b8adcdd8d9f1975c4960b1ed41b6969417d17dc86684204ff2da33  (fine-tuned)
+  inference.yml   025039bac23eb4a308efcefa4d58eab3af440767815c6ba6938468bf6353ee5a  (the authors', not changed)
+
+PrimeLedger uses only this model's reading of one line of text (primesets/ppocr.py); it is run by
+ONNX Runtime (MIT license, https://onnxruntime.ai) on the computer itself.

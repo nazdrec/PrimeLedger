@@ -18,7 +18,9 @@ from pathlib import Path
 BUILD_ONLY = {"pip", "setuptools", "wheel", "pyinstaller", "pyinstaller-hooks-contrib", "altgraph", "pefile",
               "pywin32-ctypes", "packaging", "macholib"}
 LICENSE_FILE = re.compile(r"(?i)(^|/)(licen[cs]e|copying|notice)[^/]*$")
+TPN_FILE = re.compile(r"(?i)(^|/)thirdpartynotices[^/]*$")
 LINE = "=" * 78
+MODELS = Path(__file__).resolve().parents[1] / "primesets" / "models"
 
 
 def license_of(dist: metadata.Distribution) -> str:
@@ -32,15 +34,34 @@ def license_of(dist: metadata.Distribution) -> str:
 
 
 def texts_of(dist: metadata.Distribution) -> list:
-    out = []
+    """The license texts a package carries: those of its .dist-info, else those at the top of the package
+    itself (onnxruntime keeps its LICENSE and ThirdPartyNotices.txt there)."""
+    out, top = [], []
     for item in dist.files or []:
         name = str(item).replace("\\", "/")
         if ".dist-info/" in name and LICENSE_FILE.search(name):
-            try:
-                out.append((name.split(".dist-info/", 1)[1], dist.locate_file(item).read_text(encoding="utf-8", errors="replace")))
-            except OSError:
-                continue
-    return out
+            out.append((name.split(".dist-info/", 1)[1], item))
+        elif name.count("/") == 1 and (LICENSE_FILE.search(name) or TPN_FILE.search(name)):
+            top.append((name, item))
+    found = []
+    for name, item in out or top:
+        try:
+            found.append((name, dist.locate_file(item).read_text(encoding="utf-8", errors="replace")))
+        except OSError:
+            continue
+    return found
+
+
+def models() -> list:
+    """The recognition models packed into the program (primesets/models/<name>/): where each comes from
+    (SOURCE.txt) and the text of its license (LICENSE.txt)."""
+    parts = []
+    for folder in sorted(p for p in MODELS.iterdir() if p.is_dir()) if MODELS.is_dir() else []:
+        parts += [LINE, f"Recognition model {folder.name}", LINE]
+        for name in ("SOURCE.txt", "LICENSE.txt"):
+            if (folder / name).is_file():
+                parts += [f"--- {name} ---", (folder / name).read_text(encoding="utf-8", errors="replace").strip(), ""]
+    return parts
 
 
 def main() -> int:
@@ -52,6 +73,9 @@ def main() -> int:
         "see above): the Python runtime and the libraries listed here.  Each of them stays under its",
         "own license; the texts follow.  The PyInstaller bootloader is distributed under the GPL with",
         "an exception that allows bundling programs under any license (https://pyinstaller.org/en/stable/license.html).",
+        "Of ONNX Runtime only its library onnxruntime.dll is in the exe (with the C++ runtime of",
+        "Microsoft it needs).  The text recognition model of PaddleOCR (Apache-2.0) is in the exe,",
+        "fine-tuned for PrimeLedger; what was changed, where the original is and its license are at the end.",
         "",
     ]
     dists = sorted((d for d in metadata.distributions() if (d.metadata.get("Name") or "").lower() not in BUILD_ONLY),
@@ -83,6 +107,7 @@ def main() -> int:
             parts += ["(the package carries no license file; see its page for the text of the license named above)", ""]
         for file_name, text in texts:
             parts += [f"--- {file_name} ---", text.strip(), ""]
+    parts += models()
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("\n".join(parts) + "\n", encoding="utf-8", newline="\n")
     print(f"third-party notices: {len(listing)} libraries, {target.stat().st_size // 1024} KB")
